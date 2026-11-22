@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>hwp-ai</AssemblyName>
+    <RootNamespace>HwpAiAssistant</RootNamespace>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
+    <!-- SkiaSharp ships a native library; keep the published program a single file -->
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\HwpAi.Core\HwpAi.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="setup-ko.txt" LogicalName="HwpAi.Cli.setup-ko.txt" />
+  </ItemGroup>
+
+  <Target Name="MirrorPublishToRootBin" AfterTargets="Publish" Condition="'$(RuntimeIdentifier)' != ''">
+    <ItemGroup>
+      <_PublishedFiles Include="$(PublishDir)**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_PublishedFiles)"
+          DestinationFolder="$(MSBuildThisFileDirectory)..\..\bin\$(Configuration)\$(TargetFramework)\$(RuntimeIdentifier)\publish\%(RecursiveDir)"
+          SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>
