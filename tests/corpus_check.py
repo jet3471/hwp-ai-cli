@@ -26,10 +26,10 @@ def counts(path):
                         c[t] += 1
     return c
 
-IS_WIN = BIN.lower().endswith(".exe")
+IS_WIN_INTEROP = BIN.lower().endswith(".exe") and os.name != "nt"
 
 def P(path):
-    if not IS_WIN:
+    if not IS_WIN_INTEROP:
         return path
     return subprocess.run(["wslpath", "-w", os.path.abspath(path)], capture_output=True, text=True).stdout.strip()
 
