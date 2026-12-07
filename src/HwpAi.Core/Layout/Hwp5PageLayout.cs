@@ -42,57 +42,17 @@ namespace HwpAiAssistant.Layout
             using (root)
             {
                 long remainingTotalBytes = HwpSecurity.MaxTotalDocumentBytes;
-                bool compressed = true;
-                CfbStream fh;
-                if (root.TryOpenStream("FileHeader", out fh) && fh != null)
-                {
-                    using (fh)
-                    {
-                        var b = ReadStreamBounded(fh, HwpSecurity.MaxXmlBytes, ref remainingTotalBytes);
-                        if (b.Length >= 40) compressed = (BitConverter.ToUInt32(b, 36) & 1u) != 0;
-                        if (b.Length >= 40 && (BitConverter.ToUInt32(b, 36) & 2u) != 0)
-                            throw new NotSupportedException("Password-protected .hwp files are not supported.");
-                    }
-                }
+                Hwp5FileHeaderInfo headerInfo = Hwp5ContainerReader.ReadFileHeader(root, ref remainingTotalBytes, requireHeader: false);
                 Storage body;
                 if (!root.TryOpenStorage("BodyText", out body) || body == null)
                     throw new InvalidDataException("BodyText storage not found in .hwp file.");
+                var sections = Hwp5ContainerReader.ReadBodySections(root, headerInfo.Compressed, maxSections: 256, ref remainingTotalBytes);
                 var result = new LayoutResult();
                 int page = 0;
                 int estimated = 0;
                 int totalParagraphs = 0;
-                for (int si = 0; si < 256; si++)
-                {
-                    CfbStream cs;
-                    if (!body.TryOpenStream("Section" + si.ToString(CultureInfo.InvariantCulture), out cs) || cs == null) break;
-                    byte[] raw;
-                    using (cs)
-                    {
-                        if (cs.Length < 0 || cs.Length > HwpSecurity.MaxXmlBytes)
-                            throw new InvalidDataException("Section" + si.ToString(CultureInfo.InvariantCulture) + " stream exceeds maximum allowed size.");
-                        raw = HwpSecurity.ReadStreamWithLimit(cs, HwpSecurity.MaxXmlBytes);
-                    }
-                    byte[] data = raw;
-                    if (compressed && raw.Length > 0)
-                    {
-                        try
-                        {
-                            using (var ms = new MemoryStream(raw))
-                            using (var ds = new DeflateStream(ms, CompressionMode.Decompress))
-                            {
-                                data = HwpSecurity.ReadStreamWithLimit(ds, HwpSecurity.MaxXmlBytes, ref remainingTotalBytes);
-                            }
-                        }
-                        catch (IOException ex) { throw new InvalidDataException("Section" + si.ToString(CultureInfo.InvariantCulture) + " could not be decompressed.", ex); }
-                    }
-                    else
-                    {
-                        remainingTotalBytes -= raw.Length;
-                        if (remainingTotalBytes < 0)
-                            throw new InvalidDataException("HWP 5.0 document uncompressed size exceeds maximum allowed limit.");
-                    }
-                    page = LayoutSection(data, si, page, result, ref estimated, ref totalParagraphs);
-                }
+                for (int si = 0; si < sections.Count; si++)
+                    page = LayoutSection(sections[si], si, page, result, ref estimated, ref totalParagraphs);
                 if (result.Sections.Count == 0) throw new InvalidDataException("No BodyText/SectionN stream found.");
                 result.Pages = page;
                 if (result.StoredParagraphs == 0)
@@ -108,13 +68,6 @@ namespace HwpAiAssistant.Layout
                             t.StartPage.ToString(CultureInfo.InvariantCulture) + "-" + t.EndPage.ToString(CultureInfo.InvariantCulture) + ".");
                 return result;
             }
-        }
-
-        private static byte[] ReadStreamBounded(CfbStream s, long maxEntryBytes, ref long remainingTotalBytes)
-        {
-            if (s.Length < 0 || s.Length > maxEntryBytes)
-                throw new InvalidDataException("HWP 5.0 stream exceeds maximum allowed size.");
-            return HwpSecurity.ReadStreamWithLimit(s, maxEntryBytes, ref remainingTotalBytes);
         }
 
         private sealed class CellInfo
