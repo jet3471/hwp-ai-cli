@@ -18,7 +18,7 @@ namespace HwpAiAssistant
         private static void RefuseExisting(string path, bool overwrite)
         {
             if (overwrite) return;
-            if (File.Exists(path) || Directory.Exists(path))
+            if (HwpFileExistsException.PathEntryExists(path))
                 throw new McpToolException("E_FILE_EXISTS", "The file already exists: " + DisplayPath(path) +
                     ". Ask the user before replacing it, then call again with overwrite=true, or choose a new file name.");
         }

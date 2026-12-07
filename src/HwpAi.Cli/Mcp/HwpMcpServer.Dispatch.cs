@@ -38,12 +38,14 @@ namespace HwpAiAssistant
                     case "hwp_create":
                     {
                         string file = ReqPath(a, "file", DocExt);
-                        RefuseExisting(file, OptBool(a, "overwrite"));
+                        bool overwrite = OptBool(a, "overwrite");
+                        RefuseExisting(file, overwrite);
                         argv.AddRange(new[] { "create", file });
                         // Free text goes as --name=value so the CLI never reads it as a flag (--force, -h, --json).
                         AddOpt(argv, "--text", Multiline(OptStr(a, "text")));
                         AddOpt(argv, "--table", Multiline(OptStr(a, "table")));
                         AddOpt(argv, "--template", OptStr(a, "template"));
+                        if (!overwrite) argv.Add("--no-overwrite");
                         break;
                     }
                     case "hwp_insert_text":
@@ -77,8 +79,12 @@ namespace HwpAiAssistant
                         string outPath = OptPath(a, "out", DocExt);
                         if (outPath != null)
                         {
+                            bool overwrite = OptBool(a, "overwrite");
                             if (!string.Equals(outPath, file, PathComparison()))
-                                RefuseExisting(outPath, OptBool(a, "overwrite"));
+                            {
+                                RefuseExisting(outPath, overwrite);
+                                if (!overwrite) argv.Add("--no-overwrite");
+                            }
                             argv.Add("--out");
                             argv.Add(outPath);
                         }
@@ -134,9 +140,11 @@ namespace HwpAiAssistant
                         if (!GenericCommands.Contains(cmd))
                             return ToolError("E_USAGE", "Unknown command '" + cmd + "'. Use one of: " + string.Join(", ", GenericCommands) + ".");
                         string file = ReqPath(a, "file", DocExt);
+                        bool overwrite = OptBool(a, "overwrite");
                         // template writes a fresh document over the file.
-                        if (cmd == "template") RefuseExisting(file, OptBool(a, "overwrite"));
+                        if (cmd == "template") RefuseExisting(file, overwrite);
                         argv.AddRange(new[] { cmd, file });
+                        if (cmd == "template" && !overwrite) argv.Add("--no-overwrite");
                         JsonArray extra = a["args"] as JsonArray;
                         if (a["args"] != null && extra == null) throw new McpInvalidParamsException("args must be an array of strings.");
                         if (extra != null)

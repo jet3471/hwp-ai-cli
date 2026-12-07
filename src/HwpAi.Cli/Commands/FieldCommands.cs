@@ -191,9 +191,10 @@ namespace HwpAiAssistant
         private static int RunFill(string[] args, bool jsonMode, bool forceMode)
         {
             if (args.Length < 2)
-                return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai fill <file> --set \"name=value\" [--from <values.txt>] [--out <out.hwpx>] [--allow-missing]");
+                return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai fill <file> --set \"name=value\" [--from <values.txt>] [--out <out.hwpx>] [--no-overwrite] [--allow-missing]");
             string file = args[1];
             string outFile = GetOpt(args, "--out") ?? file;
+            bool noOverwrite = HasFlag(args, "--no-overwrite");
             if (!StandaloneHwpDocument.IsSupportedDocumentExtension(outFile))
             {
                 string badExt = Path.GetExtension(outFile) ?? "";
@@ -235,6 +236,10 @@ namespace HwpAiAssistant
             if (values.Count == 0)
                 return Fail(jsonMode, CliErrorCodes.Usage, "Specify at least one --set \"name=value\" or --from <values.txt>.");
 
+            string outFullPath = Path.GetFullPath(outFile);
+            if (noOverwrite && HwpFileExistsException.PathEntryExists(outFullPath))
+                return Fail(jsonMode, CliErrorCodes.FileExists, HwpFileExistsException.FormatDefaultMessage(outFullPath));
+
             var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
             doc.LoadFromFile(file);
             var hit = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -271,9 +276,8 @@ namespace HwpAiAssistant
                     "Field(s) not found in document: " + string.Join(", ", missing.ToArray()) + " (pass --allow-missing to ignore).");
             }
             doc.XmlFillFields(values);
-            doc.SaveToFile(outFile);
+            doc.SaveToFile(outFile, allowOverwrite: !noOverwrite);
             string fullPath = Path.GetFullPath(file);
-            string outFullPath = Path.GetFullPath(outFile);
             int filledCount = hit.Values.Sum();
             if (jsonMode)
             {

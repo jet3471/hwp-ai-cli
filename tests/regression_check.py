@@ -7,6 +7,10 @@ Covers:
   - P1: MCP hwp_export overwrite default (refuse with E_FILE_EXISTS) including exact-target
         multi-page PNG checks (no partial page writes) and CLI export --no-overwrite.
   - P2: HML document-order preservation (paragraph-table-paragraph round-trip & nested tables).
+  - P1: HML nested-table & unmodeled-content E_CONTENT_LOSS guard (--force + W_CONTENT_DROPPED,
+        zero false positives on clean Hangul-style HML).
+  - P1: Concurrent --no-overwrite race safety (export .hwpx, multi-page .png, create, template, fill).
+  - P2: Non-destructive save failure (target stays byte-identical with zero stray temp files).
   - Core/CLI hardening: HWP 5.0 tab round-trip, malformed/truncated HWP 5.0 rejection, extension
         whitelist, multi-paragraph cell replace (blank lines & field safety), require-existing-file
         checks, BOM/encoding decoding & --encoding validation, replace count accuracy, strict hex
@@ -15,12 +19,16 @@ Covers:
 
 Usage: python3 tests/regression_check.py <hwp-ai binary> <work dir>
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import threading
 import zipfile
 import zlib
 
@@ -385,10 +393,345 @@ def test_audited_core_cli_fixes():
     check(rc_lb == 4 and err_code(j_lb) == "E_NO_MATCH", f"F16: replace --nth does not bridge across hp:lineBreak: {j_lb}")
 
 
+def test_p1_hml_nested_table_content_loss():
+    d = os.path.join(WORK, "p1_hml_loss")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    # 1. Nested <TABLE> inside <CELL>: read works, edit/export without --force refused with E_CONTENT_LOSS,
+    #    and --force succeeds with W_CONTENT_DROPPED.
+    nested = os.path.join(d, "nested_guard.hml")
+    with open(nested, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<HWPML Version="2.8"><HEAD SecCnt="1"/><BODY><SECTION Id="0">'
+            '<P><TEXT><CHAR>BeforeTable</CHAR></TEXT></P>'
+            '<P><TEXT><TABLE RowCount="1" ColCount="2"><ROW>'
+            '<CELL><PARALIST><P><TEXT><CHAR>OuterLeft</CHAR><TABLE RowCount="1" ColCount="1"><ROW>'
+            '<CELL><PARALIST><P><TEXT><CHAR>InnerCell</CHAR></TEXT></P></PARALIST></CELL>'
+            '</ROW></TABLE></TEXT></P></PARALIST></CELL>'
+            '<CELL><PARALIST><P><TEXT><CHAR>OuterRight</CHAR></TEXT></P></PARALIST></CELL>'
+            '</ROW></TABLE></TEXT></P>'
+            '<P><TEXT><CHAR>AfterTable</CHAR></TEXT></P>'
+            '</SECTION></BODY></HWPML>\n'
+        )
+    orig_bytes = open(nested, "rb").read()
+
+    for label, args in [
+        ("insert-text", ["insert-text", to_bin_path(nested), "--text", "Appended"]),
+        ("replace", ["replace", to_bin_path(nested), "--old", "BeforeTable", "--new", "Updated"]),
+    ]:
+        rc, j, _ = run_cli(args)
+        msg = (j.get("error") or {}).get("message", "") if isinstance(j, dict) else ""
+        check(
+            rc == 4 and err_code(j) == "E_CONTENT_LOSS" and "TABLE (nested): 1" in msg
+            and open(nested, "rb").read() == orig_bytes,
+            f"p1_hml_loss: {label} on nested-table HML without --force refuses with E_CONTENT_LOSS leaving file untouched: {j}",
+        )
+
+    for ext in (".hml", ".hwpx", ".hwp"):
+        out_p = os.path.join(d, "refused" + ext)
+        rc, j, _ = run_cli(["export", to_bin_path(nested), "--out", to_bin_path(out_p)])
+        msg = (j.get("error") or {}).get("message", "") if isinstance(j, dict) else ""
+        check(
+            rc == 4 and err_code(j) == "E_CONTENT_LOSS" and "TABLE (nested): 1" in msg and not os.path.exists(out_p),
+            f"p1_hml_loss: export nested-table HML to {ext} without --force refuses with E_CONTENT_LOSS: {j}",
+        )
+
+    forced = os.path.join(d, "nested_forced.hml")
+    shutil.copyfile(nested, forced)
+    rc_f, j_f, err_f = run_cli(["insert-text", to_bin_path(forced), "--text", "ForcedLine", "--force"])
+    rc_fr, j_fr, _ = run_cli(["read", to_bin_path(forced), "--format", "json"])
+    check(
+        rc_f == 0 and j_f.get("ok") is True and "W_CONTENT_DROPPED" in err_f and "TABLE (nested): 1" in err_f
+        and rc_fr == 0 and j_fr.get("blocks", [{}])[-1].get("text") == "ForcedLine",
+        f"p1_hml_loss: insert-text --force on nested-table HML succeeds with W_CONTENT_DROPPED (stderr={err_f!r})",
+    )
+
+    # 2. Deeply nested + mixed-case <table ...> directly inside <SECTION>/<TABLE>/<CELL>
+    deep = os.path.join(d, "deep_nested.hml")
+    with open(deep, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<HWPML Version="2.8"><HEAD SecCnt="1"/><BODY><SECTION Id="0">'
+            '<TABLE RowCount="1" ColCount="1"><ROW><CELL>'
+            '<table RowCount="1" ColCount="1"><row><cell><paralist><p><text><char>Level1</char>'
+            '<Table RowCount="1" ColCount="1"><Row><Cell><ParaList><P><Text><Char>Level2</Char></Text></P></ParaList></Cell></Row></Table>'
+            '</text></p></paralist></cell></row></table>'
+            '</CELL></ROW></TABLE>'
+            '</SECTION></BODY></HWPML>\n'
+        )
+    deep_bytes = open(deep, "rb").read()
+    rc_d, j_d, _ = run_cli(["insert-text", to_bin_path(deep), "--text", "X"])
+    msg_d = (j_d.get("error") or {}).get("message", "") if isinstance(j_d, dict) else ""
+    check(
+        rc_d == 4 and err_code(j_d) == "E_CONTENT_LOSS" and "TABLE (nested): 2" in msg_d
+        and open(deep, "rb").read() == deep_bytes,
+        f"p1_hml_loss: deeply nested mixed-case HML tables refused with TABLE (nested): 2: {j_d}",
+    )
+
+    # 3. Clean Hangul-style HML with standard metadata/layout elements edits cleanly with exit 0 and zero warnings
+    clean = os.path.join(d, "clean_hangul.hml")
+    with open(clean, "w", encoding="utf-8") as f:
+        f.write(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<HWPML Version="2.8"><HEAD SecCnt="1"><MAPPINGTABLE><CHARSHAPELIST/></MAPPINGTABLE></HEAD><BODY><SECTION Id="0">'
+            '<P><TEXT><SECDEF><STARTNUMBER Page="1"/><HIDE Header="0"/>'
+            '<PAGEDEF Width="59528" Height="84188"><PAGEMARGIN Left="8504" Right="8504" Top="5668" Bottom="4252" Header="4252" Footer="4252" Gutter="0"/></PAGEDEF>'
+            '<FOOTNOTESHAPE><AUTONUMFORMAT/></FOOTNOTESHAPE><PAGEBORDERFILL><PAGEOFFSET/></PAGEBORDERFILL></SECDEF>'
+            '<COLDEF Type="Newspaper" Count="1"/>'
+            '<CHAR>CleanPara</CHAR></TEXT><LINESEGARRAY><LINESEG/></LINESEGARRAY></P>'
+            '<P><TEXT><TABLE RowCount="1" ColCount="2"><SHAPEOBJECT><SIZE/><POSITION/><OUTSIDEMARGIN/></SHAPEOBJECT><INSIDEMARGIN/>'
+            '<ROW><CELL><CELLMARGIN/><PARALIST><P><TEXT><CHAR>Key</CHAR></TEXT></P></PARALIST></CELL>'
+            '<CELL><CELLMARGIN/><PARALIST><P><TEXT><CHAR>Val</CHAR></TEXT></P></PARALIST></CELL></ROW></TABLE></TEXT></P>'
+            '</SECTION></BODY></HWPML>\n'
+        )
+    rc_c1, j_c1, err_c1 = run_cli(["insert-text", to_bin_path(clean), "--text", "CleanAdded"])
+    rc_c2, j_c2, err_c2 = run_cli(["replace", to_bin_path(clean), "--old", "CleanPara", "--new", "CleanUpdated"])
+    check(
+        rc_c1 == 0 and rc_c2 == 0 and "W_CONTENT_DROPPED" not in err_c1 and "W_CONTENT_DROPPED" not in err_c2,
+        f"p1_hml_loss: clean Hangul-style HML edits cleanly without false content-loss error/warning (err1={err_c1!r}, err2={err_c2!r})",
+    )
+
+
+def test_p1_concurrent_no_overwrite_race():
+    d = os.path.join(WORK, "p1_race")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    # 1. Parallel export --no-overwrite to the same .hwpx path
+    n_hwpx = 6
+    src_hwpx = []
+    for i in range(n_hwpx):
+        p = os.path.join(d, f"src_{i}.hwpx")
+        rc, _, _ = run_cli(["create", to_bin_path(p), "--text", f"RACE_HWPX_WINNER_{i}"])
+        assert rc == 0, f"failed to create race source {i}"
+        src_hwpx.append(to_bin_path(p))
+
+    hwpx_race_dir = os.path.join(d, "hwpx_out")
+    os.makedirs(hwpx_race_dir)
+    hwpx_target = os.path.join(hwpx_race_dir, "shared.hwpx")
+    bin_hwpx_target = to_bin_path(hwpx_target)
+
+    barrier_h = threading.Barrier(n_hwpx)
+
+    def run_hwpx_worker(idx):
+        barrier_h.wait()
+        return idx, run_cli(["export", src_hwpx[idx], "--out", bin_hwpx_target, "--no-overwrite"])
+
+    with ThreadPoolExecutor(max_workers=n_hwpx) as ex:
+        hwpx_results = list(ex.map(run_hwpx_worker, range(n_hwpx)))
+
+    winners_h = [idx for idx, (rc, j, _) in hwpx_results if rc == 0 and j.get("ok") is True]
+    losers_h = [(idx, rc, j) for idx, (rc, j, _) in hwpx_results if idx not in winners_h]
+    losers_h_ok = all(rc == 3 and err_code(j) == "E_FILE_EXISTS" for _, rc, j in losers_h)
+    rc_rh, j_rh, _ = run_cli(["read", bin_hwpx_target, "--format", "json"])
+    winner_text = j_rh.get("blocks", [{}])[0].get("text") if rc_rh == 0 and j_rh.get("blocks") else None
+    strays_h = [n for n in os.listdir(hwpx_race_dir) if ".tmp." in n]
+    check(
+        len(winners_h) == 1 and len(losers_h) == n_hwpx - 1 and losers_h_ok
+        and winner_text == f"RACE_HWPX_WINNER_{winners_h[0]}" and not strays_h,
+        f"p1_race: {n_hwpx}-way concurrent export .hwpx --no-overwrite has exactly 1 winner ({winners_h}), valid winner content ({winner_text!r}), all losers E_FILE_EXISTS, zero strays ({strays_h})",
+    )
+
+    # 2. Parallel multi-page PNG export --no-overwrite to the same base .png path
+    n_png = 4
+    src_png = []
+    for i in range(n_png):
+        p = os.path.join(d, f"mp_src_{i}.hwpx")
+        rows = "\\n".join([f"Doc{i}ColA|Doc{i}ColB"] + [f"doc{i} row {r}|{r}" for r in range(60)])
+        rc, _, _ = run_cli(["create", to_bin_path(p), "--text", f"PNG_RACE_DOC_{i}", "--table", rows])
+        assert rc == 0, f"failed to create multi-page race source {i}"
+        src_png.append(to_bin_path(p))
+
+    png_race_dir = os.path.join(d, "png_out")
+    os.makedirs(png_race_dir)
+    png_target = os.path.join(png_race_dir, "shared.png")
+    bin_png_target = to_bin_path(png_target)
+
+    barrier_p = threading.Barrier(n_png)
+
+    def run_png_worker(idx):
+        barrier_p.wait()
+        return idx, run_cli(["export", src_png[idx], "--out", bin_png_target, "--dpi", "72", "--no-overwrite"])
+
+    with ThreadPoolExecutor(max_workers=n_png) as ex:
+        png_results = list(ex.map(run_png_worker, range(n_png)))
+
+    winners_p = [(idx, j) for idx, (rc, j, _) in png_results if rc == 0 and j.get("ok") is True]
+    winner_p_ids = {idx for idx, _ in winners_p}
+    losers_p = [(idx, rc, j) for idx, (rc, j, _) in png_results if idx not in winner_p_ids]
+    losers_p_ok = all(rc == 3 and err_code(j) == "E_FILE_EXISTS" for _, rc, j in losers_p)
+
+    png_files_ok = False
+    strays_p = [n for n in os.listdir(png_race_dir) if ".tmp." in n]
+    if len(winners_p) == 1:
+        w_idx, w_json = winners_p[0]
+        written_pages = w_json.get("writtenPages") or []
+        expected_names = sorted(f"shared-{n}.png" for n in written_pages)
+        actual_names = sorted(os.listdir(png_race_dir))
+        valid_pngs = all(
+            open(os.path.join(png_race_dir, nm), "rb").read().startswith(b"\x89PNG\r\n\x1a\n")
+            for nm in expected_names
+            if os.path.isfile(os.path.join(png_race_dir, nm))
+        )
+        # Render the winning source alone and verify page 1 matches the raced output byte-for-byte
+        golden_dir = os.path.join(d, "png_golden")
+        os.makedirs(golden_dir)
+        golden_base = os.path.join(golden_dir, "golden.png")
+        rc_g, _, _ = run_cli(["export", src_png[w_idx], "--out", to_bin_path(golden_base), "--page", "1", "--dpi", "72"])
+        page1_matches = (
+            rc_g == 0
+            and os.path.isfile(golden_base)
+            and os.path.isfile(os.path.join(png_race_dir, "shared-1.png"))
+            and open(os.path.join(png_race_dir, "shared-1.png"), "rb").read() == open(golden_base, "rb").read()
+        )
+        png_files_ok = len(written_pages) >= 2 and actual_names == expected_names and valid_pngs and page1_matches
+
+    check(
+        len(winners_p) == 1 and len(losers_p) == n_png - 1 and losers_p_ok and png_files_ok and not strays_p,
+        f"p1_race: {n_png}-way concurrent multi-page PNG export --no-overwrite has exactly 1 winner ({[i for i, _ in winners_p]}), intact winner pages, zero partial/stray files ({strays_p})",
+    )
+
+    # 3. create / template / fill --out --no-overwrite refusal and concurrent create race
+    existing = os.path.join(d, "existing_guard.hwpx")
+    run_cli(["create", to_bin_path(existing), "--text", "KEEP_EXISTING"])
+    existing_bytes = open(existing, "rb").read()
+
+    form_doc = os.path.join(d, "race_form.hwpx")
+    run_cli(["create", to_bin_path(form_doc), "--text", "Val: @k"])
+    run_cli(["field", to_bin_path(form_doc), "--match", "@k", "--name", "k", "--direction", "Enter k"])
+
+    for label, cmd in [
+        ("create --no-overwrite", ["create", to_bin_path(existing), "--text", "NEW", "--no-overwrite"]),
+        ("template --no-overwrite", ["template", to_bin_path(existing), "--type", "official", "--no-overwrite"]),
+        ("fill --out --no-overwrite", ["fill", to_bin_path(form_doc), "--set", "k=V", "--out", to_bin_path(existing), "--no-overwrite"]),
+    ]:
+        rc, j, _ = run_cli(cmd)
+        check(
+            rc == 3 and err_code(j) == "E_FILE_EXISTS" and open(existing, "rb").read() == existing_bytes,
+            f"p1_race: {label} refuses existing target with E_FILE_EXISTS leaving file untouched: {j}",
+        )
+
+    n_create = 4
+    create_dir = os.path.join(d, "create_out")
+    os.makedirs(create_dir)
+    create_target = os.path.join(create_dir, "raced_create.hwpx")
+    bin_create_target = to_bin_path(create_target)
+    barrier_c = threading.Barrier(n_create)
+
+    def run_create_worker(idx):
+        barrier_c.wait()
+        return idx, run_cli(["create", bin_create_target, "--text", f"RACE_CREATE_WINNER_{idx}", "--no-overwrite"])
+
+    with ThreadPoolExecutor(max_workers=n_create) as ex:
+        c_results = list(ex.map(run_create_worker, range(n_create)))
+
+    c_winners = [idx for idx, (rc, j, _) in c_results if rc == 0 and j.get("ok") is True]
+    c_losers = [(idx, rc, j) for idx, (rc, j, _) in c_results if idx not in c_winners]
+    c_losers_ok = all(rc == 3 and err_code(j) == "E_FILE_EXISTS" for _, rc, j in c_losers)
+    rc_rc, j_rc, _ = run_cli(["read", bin_create_target, "--format", "json"])
+    c_text = j_rc.get("blocks", [{}])[0].get("text") if rc_rc == 0 and j_rc.get("blocks") else None
+    c_strays = [n for n in os.listdir(create_dir) if ".tmp." in n]
+    check(
+        len(c_winners) == 1 and len(c_losers) == n_create - 1 and c_losers_ok
+        and c_text == f"RACE_CREATE_WINNER_{c_winners[0]}" and not c_strays,
+        f"p1_race: {n_create}-way concurrent create --no-overwrite has exactly 1 winner ({c_winners}), intact content ({c_text!r}), zero strays ({c_strays})",
+    )
+
+
+def test_p2_non_destructive_save_failure():
+    d = os.path.join(WORK, "p2_nondestructive")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+
+    src = os.path.join(d, "src.hwpx")
+    rc_s, _, _ = run_cli(["create", to_bin_path(src), "--text", "REPLACEMENT_CONTENT"])
+    check(rc_s == 0, "p2_nondestructive: created replacement source document")
+
+    # 1. Cross-OS: overwriting a non-empty directory target fails cleanly without corrupting directory or leaving stray temps
+    dir_target = os.path.join(d, "dir_target.hwpx")
+    os.makedirs(dir_target)
+    keep_in_dir = os.path.join(dir_target, "keep.txt")
+    with open(keep_in_dir, "wb") as f:
+        f.write(b"KEEP_DIR_SENTINEL")
+    rc_d, j_d, _ = run_cli(["export", to_bin_path(src), "--out", to_bin_path(dir_target)])
+    strays_d = [n for n in os.listdir(d) if ".tmp." in n]
+    check(
+        rc_d != 0 and os.path.isdir(dir_target) and open(keep_in_dir, "rb").read() == b"KEEP_DIR_SENTINEL" and not strays_d,
+        f"p2_nondestructive: export onto directory target fails non-zero without stray temps (rc={rc_d}, strays={strays_d}): {j_d}",
+    )
+
+    # 2. Platform-specific atomic replace failure against an existing target file
+    is_win_target = (os.name == "nt") or IS_WIN_INTEROP
+    if is_win_target:
+        ro_target = os.path.join(d, "readonly_target.hwpx")
+        rc_t, _, _ = run_cli(["create", to_bin_path(ro_target), "--text", "ORIGINAL_INTACT_CONTENT"])
+        check(rc_t == 0, "p2_nondestructive: created Windows read-only target")
+        before_bytes = open(ro_target, "rb").read()
+        try:
+            os.chmod(ro_target, stat.S_IREAD)
+            rc_e, j_e, _ = run_cli(["export", to_bin_path(src), "--out", to_bin_path(ro_target)])
+            rc_i, j_i, _ = run_cli(["insert-text", to_bin_path(ro_target), "--text", "MUST_NOT_WRITE"])
+            strays = [n for n in os.listdir(d) if ".tmp." in n]
+            check(
+                rc_e != 0 and rc_i != 0 and open(ro_target, "rb").read() == before_bytes and not strays,
+                f"p2_nondestructive: Windows read-only target fails non-zero leaving file intact and zero stray temps (rc_e={rc_e}, rc_i={rc_i}, strays={strays})",
+            )
+        finally:
+            try:
+                os.chmod(ro_target, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+
+        if os.name == "nt":
+            locked_target = os.path.join(d, "locked_target.hwpx")
+            run_cli(["create", to_bin_path(locked_target), "--text", "LOCKED_ORIGINAL_CONTENT"])
+            before_locked = open(locked_target, "rb").read()
+            # Python open("rb") on Windows omits FILE_SHARE_DELETE, forcing ReplaceFileW/MoveFileExW to fail
+            # after the temp file is written; without a destructive File.Copy fallback, locked_target stays intact.
+            with open(locked_target, "rb"):
+                rc_l, j_l, _ = run_cli(["export", to_bin_path(src), "--out", to_bin_path(locked_target)])
+            strays_l = [n for n in os.listdir(d) if ".tmp." in n]
+            check(
+                rc_l != 0 and open(locked_target, "rb").read() == before_locked and not strays_l,
+                f"p2_nondestructive: Windows locked target fails non-zero leaving file intact and zero stray temps (rc={rc_l}, strays={strays_l}): {j_l}",
+            )
+    else:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            print("[PASS] p2_nondestructive: skipped POSIX 0555 dir check when running as root")
+        else:
+            # Use native POSIX temp storage (not WORK, which can live on WSL DrvFs where 0555 is ignored).
+            ro_dir = tempfile.mkdtemp(prefix="hwpai_ro_")
+            try:
+                target = os.path.join(ro_dir, "target.hwpx")
+                rc_t, _, _ = run_cli(["create", target, "--text", "ORIGINAL_INTACT_CONTENT"])
+                check(rc_t == 0, "p2_nondestructive: created target inside POSIX parent dir")
+                before_bytes = open(target, "rb").read()
+                os.chmod(target, 0o644)
+                os.chmod(ro_dir, 0o555)
+                rc_e, j_e, _ = run_cli(["export", src, "--out", target])
+                rc_i, j_i, _ = run_cli(["insert-text", target, "--text", "MUST_NOT_WRITE"])
+                strays = [n for n in os.listdir(ro_dir) if ".tmp." in n]
+                check(
+                    rc_e != 0 and rc_i != 0 and open(target, "rb").read() == before_bytes and not strays,
+                    f"p2_nondestructive: POSIX 0555 parent dir fails non-zero leaving writable target intact and zero stray temps (rc_e={rc_e}, rc_i={rc_i}, strays={strays})",
+                )
+            finally:
+                try:
+                    os.chmod(ro_dir, 0o755)
+                except OSError:
+                    pass
+                shutil.rmtree(ro_dir, ignore_errors=True)
+
+
 def main():
     test_p1_bak_preservation()
     test_p1_export_no_overwrite()
     test_p2_hml_document_order()
+    test_p1_hml_nested_table_content_loss()
+    test_p1_concurrent_no_overwrite_race()
+    test_p2_non_destructive_save_failure()
     test_audited_core_cli_fixes()
     if failures:
         print(f"regression_check: {len(failures)} FAILED")

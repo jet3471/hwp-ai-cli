@@ -164,6 +164,10 @@ namespace HwpAiAssistant
             {
                 return Fail(jsonMode, CliErrorCodes.FileNotFound, dnf.Message);
             }
+            catch (HwpFileExistsException fex)
+            {
+                return Fail(jsonMode, CliErrorCodes.FileExists, fex.Message);
+            }
             catch (NotSupportedException nse)
             {
                 return Fail(jsonMode, CliErrorCodes.Unsupported, nse.Message);

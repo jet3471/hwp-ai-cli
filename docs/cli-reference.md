@@ -27,6 +27,8 @@ hwp-ai help [<command>] [--json]
 * **`.hwp` input** (editing in place or `export` to any format) is read into the internal model. HWP 5.0 records are split into two groups:
   * **Content** the model cannot represent: drawing objects and pictures (`CTRL_HEADER(gso)` with `SHAPE_COMPONENT*`), equations, OLE objects, charts, text art, video, form objects, memos, headers and footers, footnotes and endnotes, fields such as `CTRL_HEADER(%clk)` or `CTRL_HEADER(%fmu)`, bookmarks, and any unknown control. The save fails with `E_CONTENT_LOSS`.
   * **Formatting** the model simplifies: character shape runs (`PARA_CHAR_SHAPE`), range tags, list headers, footnote shape, page border fill, control data, and the section, column, page number, and numbering controls (`secd`, `cold`, `pghd`, `pgct`, `pgnp`, `nwno`, `atno`, `idxm`). The save succeeds and prints a warning line.
+* **`.hml` input** (editing in place or `export` to any format) is read into the internal model in document order. If the source contains nested `<TABLE>` elements inside table cells (or other unmodeled HWPML body content such as pictures, shapes, text boxes, equations, OLE objects, charts, headers/footers, footnotes/endnotes, memos, fields, or bookmarks), saving fails with `E_CONTENT_LOSS` unless `--force` is passed (which saves and emits `W_CONTENT_DROPPED`).
+* **Atomic saves & `--no-overwrite`**: every document and render save writes to a unique sibling temp file and commits atomically without truncating or corrupting an existing target on failure (and without touching `<file>.bak`). Commands that accept `--no-overwrite` (`create`, `template`, `fill`, `export`) enforce overwrite refusal atomically at commit time (including dangling symlinks and multi-page PNG page sets) so concurrent runs never clobber an existing file.
 * **Warnings** are printed to `stderr` as `warning: <CODE>: <message>` in both text and `--json` mode, so the single JSON line on `stdout` is unchanged. Codes: `W_FORMAT_SIMPLIFIED` (formatting records listed in the message were not kept) and `W_CONTENT_DROPPED` (`--force` saved without the listed content).
 * **Safety check on every `.hwpx` save**: if the count of any unmodeled element type would drop compared with the loaded document (for example, `replace` or `cell --text` overwriting text that contains a picture), the save fails with `E_CONTENT_LOSS`.
 * **`--force`** skips both checks and saves anyway. Use it only when losing the listed content is acceptable.
@@ -41,7 +43,7 @@ hwp-ai help [<command>] [--json]
 | `1` | `E_INVALID_OPTION` | Invalid option value or syntax (unknown template/border type, invalid `#RRGGBB` color, invalid `--from` or `--format`, malformed index selector, mismatched `--widths`/`--heights` count, non-numeric dimension, a number that is not finite or out of range such as `NaN`, `Infinity` or `split-cell --rows 999999`, or an unsupported `export` extension). |
 | `2` | `E_UNSUPPORTED` | Unsupported command (`sign`, `sign-stamp`, `sign-request`, `request-sign`, `ask`) or unsupported format (opening image/PDF files, drawing `.pdf`/`.png` from a file that is not `.hwpx`, `.hwp` or `.hml`, `layout` or `sign-image` on a format they do not read). |
 | `3` | `E_FILE_NOT_FOUND` | Input document file or `--from` values file does not exist. |
-| `3` | `E_FILE_EXISTS` | Output file (or a page file for multi-page PNG export) already exists when `--no-overwrite` is passed or when an MCP tool is called without `overwrite: true`. |
+| `3` | `E_FILE_EXISTS` | Output file (or a page file for multi-page PNG export) already exists when `--no-overwrite` is passed (`create`, `template`, `fill`, `export`) or when an MCP tool is called without `overwrite: true`. Enforced atomically at commit time. |
 | `3` | `E_INVALID_DOCUMENT` | Corrupted or invalid `.hwpx` / `.hwp` / `.hml` file, or safety size limit exceeded. |
 | `3` | `E_IO` | File system read/write or permission failure. |
 | `4` | `E_NO_MATCH` | No paragraph matched `--match` in `format`, `--old` text not found in `replace`, or `--match` placeholder not found in `field`. |
@@ -50,7 +52,7 @@ hwp-ai help [<command>] [--json]
 | `4` | `E_TABLE_INDEX` | `--table` index is out of range (`0..tableCount-1`). |
 | `4` | `E_CELL_INDEX` | Row or column index (`--row`, `--col`, `--r1`, `--c1`, `--r2`, `--c2`) is out of range or refers to a hidden merged cell. |
 | `4` | `E_PARAGRAPH_INDEX` | Paragraph index (`--index` in `format`, `--paragraph` in `field`) is out of range (`0..paragraphCount-1`). |
-| `4` | `E_CONTENT_LOSS` | The save would drop document content the engine does not model (text boxes, shapes, pictures, equations, unknown elements, or unmodeled HWP 5.0 records). The file is not written. Re-run with `--force` to save anyway. |
+| `4` | `E_CONTENT_LOSS` | The save would drop document content the engine does not model (text boxes, shapes, pictures, equations, nested HML tables, unmodeled HWPML elements, unknown HWPX elements, or unmodeled HWP 5.0 records). The file is not written. Re-run with `--force` to save anyway. |
 
 The MCP server (`hwp-ai mcp`) also enforces `E_FILE_EXISTS` (default on file-creating and export tools unless `overwrite` is `true`) and adds `E_PATH_OUTSIDE_ROOT` (a path resolves outside `--root`). See section 2.23b.
 
@@ -75,17 +77,18 @@ Create a new `.hwpx`, `.hwp`, or `.hml` document from initial paragraphs, a pipe
 
 * **Syntax**:
   ```text
-  hwp-ai create <file> [--text "<lines>"] [--table "<rows>"] [--template official|report|minutes|paper2col] [page-setup options] [--json]
+  hwp-ai create <file> [--text "<lines>"] [--table "<rows>"] [--template official|report|minutes|paper2col] [page-setup options] [--no-overwrite] [--json]
   ```
 * **Arguments & Defaults**:
   | Option | Default | Description |
   |---|---|---|
-  | `<file>` | *(required)* | Output document path ending in `.hwpx`, `.hwp` or `.hml`. No other extension is a document format (the MCP tool `hwp_create` refuses them). An existing file at that path is replaced by the CLI; the MCP tool refuses it unless `overwrite` is `true` (`E_FILE_EXISTS`). |
+  | `<file>` | *(required)* | Output document path ending in `.hwpx`, `.hwp` or `.hml`. No other extension is a document format (the MCP tool `hwp_create` refuses them). An existing file at that path is replaced by the CLI unless `--no-overwrite` is passed; the MCP tool refuses it unless `overwrite` is `true` (`E_FILE_EXISTS`). |
   | `--text "<lines>"` | `""` (1 empty paragraph) | Initial paragraph text. Literal `\n` or newline splits into multiple paragraphs. |
   | `--table "<rows>"` | *(none)* | Initial table rows separated by `\n`, columns separated by `\|`. |
   | `--template <name>` | *(none)* | Built-in template (`official`, `report`, `minutes`, `paper2col`). |
+  | `--no-overwrite` | `false` | Refuse atomically with `E_FILE_EXISTS` (exit code `3`) if `<file>` already exists. |
   | Page-setup flags | A4 portrait | `--paper`, `--orientation`, `--preset`, `--top`, `--bottom`, `--left`, `--right`, `--header`, `--footer`, `--gutter`. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_EXISTS`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai create /tmp/hwp-ai-examples/doc.hwpx --text "Quarterly Status Report\nPrepared by Engineering Team." --table "Item|Q1|Q2\nRevenue|120|150\nCost|80|90"
@@ -106,14 +109,15 @@ Create a document initialized with a built-in layout template.
 
 * **Syntax**:
   ```text
-  hwp-ai template <file> [--type official|report|minutes|paper2col] [--json]
+  hwp-ai template <file> [--type official|report|minutes|paper2col] [--no-overwrite] [--json]
   ```
 * **Arguments & Defaults**:
   | Option | Default | Description |
   |---|---|---|
   | `<file>` | *(required)* | Output document path. |
   | `--type <name>` | `official` | Template key: `official`, `report`, `minutes`, or `paper2col`. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_IO`).
+  | `--no-overwrite` | `false` | Refuse atomically with `E_FILE_EXISTS` (exit code `3`) if `<file>` already exists. |
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_EXISTS`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai template /tmp/hwp-ai-examples/tpl.hwpx --type official
@@ -653,7 +657,7 @@ Populate click-here fields by name from `--set "name=value"` arguments and/or a 
 
 * **Syntax**:
   ```text
-  hwp-ai fill <file> --set "<name>=<value>" [--set ...] [--from <values.txt>] [--encoding <name>] [--out <out.hwpx>] [--allow-missing] [--json]
+  hwp-ai fill <file> --set "<name>=<value>" [--set ...] [--from <values.txt>] [--encoding <name>] [--out <out.hwpx>] [--no-overwrite] [--allow-missing] [--json]
   ```
 * **Arguments & Defaults**:
   | Option | Default | Description |
@@ -662,8 +666,9 @@ Populate click-here fields by name from `--set "name=value"` arguments and/or a 
   | `--from <values.txt>` | *(none)* | Text file with `name=value` lines (`#` comments and blank lines ignored). BOMs (UTF-8, UTF-16, UTF-32) are detected automatically; otherwise strict UTF-8 is used unless `--encoding` is given. |
   | `--encoding <name>` | *(BOM or strict UTF-8)* | Explicit text encoding for `--from` (for example `utf-8`, `utf-16le`, `cp949`, `euc-kr`). |
   | `--out <path>` | `<file>` (in-place) | Destination file path (must end in `.hwpx`, `.hwp`, or `.hml`). |
+  | `--no-overwrite` | `false` | Refuse atomically with `E_FILE_EXISTS` (exit code `3`) if the destination file already exists. |
   | `--allow-missing` | `false` | Succeed even if some specified field names do not exist in the document. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`), `4` (`E_FIELD_NOT_FOUND`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_FILE_EXISTS`, `E_INVALID_DOCUMENT`, `E_IO`), `4` (`E_FIELD_NOT_FOUND`).
 * **Example**:
   ```bash
   hwp-ai fill /tmp/hwp-ai-examples/form.hwpx --set "applicant=Jane Doe" --set "department=Platform Engineering" --out /tmp/hwp-ai-examples/form-filled.hwpx
@@ -802,7 +807,7 @@ Convert a document between `.hwpx`, `.hwp`, and `.hml` formats, or draw its page
   | `--out <outFile>` | *(required)* | Output path ending in `.hwpx`, `.hwp`, `.hml`, `.pdf` or `.png`. Any other extension (for example `.txt`) fails with `E_INVALID_OPTION`. |
   | `--page <N>` | all pages | `.pdf`/`.png` only: draw just page `N` (1-based). |
   | `--dpi <N>` | `150` | `.png` only: resolution, `36` to `600`. |
-  | `--no-overwrite` | `false` | Fail with `E_FILE_EXISTS` (exit code `3`) before writing if `--out` — or any page file that multi-page `.png` export would write — already exists. |
+  | `--no-overwrite` | `false` | Refuse atomically with `E_FILE_EXISTS` (exit code `3`) if `--out` — or any page file that multi-page `.png` export would write — already exists (rolling back any newly written pages of the same invocation on concurrent conflict). |
 * **Drawing (`.pdf`, `.png`)**:
   * Pages follow the same layout as `layout`: the line layout the word processor stored in each paragraph is used where present; other paragraphs are measured, so their line and page breaks are estimates (`W_LAYOUT_ESTIMATED` from `layout`).
   * Text, tables (borders, fills, merged cells, rows split across pages, repeated header rows), pictures (PNG, JPEG, BMP, GIF), text boxes, shapes (rectangles, ellipses, lines with arrow heads, polygons, arcs, curves and groups, with solid or gradient fills), footnotes, headers and footers, page numbers, automatic numbering and bullets are drawn. Footnotes sit at the bottom of the page under a separator line; paragraphs that `hwp-ai` measures leave room for them, and `layout` counts pages the same way. Equations, charts, OLE objects, text art and endnotes are not drawn and are reported as warnings on `stderr`.

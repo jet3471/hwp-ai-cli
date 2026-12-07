@@ -16,6 +16,18 @@ namespace HwpAiAssistant
 {
     public partial class StandaloneHwpDocument
     {
+        private static readonly HashSet<string> UnmodeledHmlContentElements = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "PICTURE", "IMAGE", "RECTANGLE", "DRAWTEXT", "TEXTBOX", "EQUATION",
+            "LINE", "ELLIPSE", "ARC", "POLYGON", "CURVE",
+            "CONNECTLINE", "CONTAINER", "OLE", "CHART", "VIDEO",
+            "DUTMAL", "COMPOSE", "BOOKMARK", "TEXTART", "UNKNOWNOBJECT",
+            "HEADER", "FOOTER", "FOOTNOTE", "ENDNOTE", "MEMO",
+            "HIDDENCOMMENT", "CAPTION", "MASTERPAGE", "FIELDBEGIN",
+            "FORMOBJECT", "BUTTON", "RADIOBUTTON", "CHECKBUTTON",
+            "COMBOBOX", "EDIT", "LISTBOX", "SCROLLBAR"
+        };
+
         public void LoadHmlString(string hml)
         {
             if (string.IsNullOrEmpty(hml)) return;
@@ -66,6 +78,7 @@ namespace HwpAiAssistant
                             Blocks.Add(StandaloneDocBlock.CreateTable(tInfo.Rows));
                             tableIndex++;
                         }
+                        ScanHmlSubtreeForUnmodeledContent(child, includeSelf: false);
                     }
                     else if (local.Equals("P", StringComparison.OrdinalIgnoreCase))
                     {
@@ -73,6 +86,11 @@ namespace HwpAiAssistant
                         AppendHmlParagraphElementInOrder(child, paraSb, ref tableIndex);
                         if (paraSb.Length > 0)
                             Blocks.Add(StandaloneDocBlock.CreateParagraph(paraSb.ToString()));
+                    }
+                    else if (!local.Equals("HEAD", StringComparison.OrdinalIgnoreCase) &&
+                             !local.Equals("TAIL", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ScanHmlSubtreeForUnmodeledContent(child, includeSelf: true);
                     }
                 }
             }
@@ -86,6 +104,8 @@ namespace HwpAiAssistant
                 if (local.Equals("CHAR", StringComparison.OrdinalIgnoreCase))
                 {
                     paraSb.Append(HmlTableParser.ExtractHmlCharText(child));
+                    if (child.HasElements)
+                        ScanHmlSubtreeForUnmodeledContent(child, includeSelf: false);
                 }
                 else if (local.Equals("TABLE", StringComparison.OrdinalIgnoreCase))
                 {
@@ -100,11 +120,39 @@ namespace HwpAiAssistant
                         Blocks.Add(StandaloneDocBlock.CreateTable(tInfo.Rows));
                         tableIndex++;
                     }
+                    ScanHmlSubtreeForUnmodeledContent(child, includeSelf: false);
                 }
                 else if (local.Equals("TEXT", StringComparison.OrdinalIgnoreCase))
                 {
                     AppendHmlParagraphElementInOrder(child, paraSb, ref tableIndex);
                 }
+                else
+                {
+                    ScanHmlSubtreeForUnmodeledContent(child, includeSelf: true);
+                }
+            }
+        }
+
+        private void ScanHmlSubtreeForUnmodeledContent(XElement root, bool includeSelf)
+        {
+            if (root == null) return;
+            IEnumerable<XElement> nodes = includeSelf ? root.DescendantsAndSelf() : root.Descendants();
+            foreach (var el in nodes)
+            {
+                RecordIfUnmodeledHmlElement(el);
+            }
+        }
+
+        private void RecordIfUnmodeledHmlElement(XElement el)
+        {
+            string local = el.Name.LocalName;
+            if (local.Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+            {
+                RecordUnmodeledHmlElement("TABLE (nested)");
+            }
+            else if (UnmodeledHmlContentElements.Contains(local))
+            {
+                RecordUnmodeledHmlElement(local.ToUpperInvariant());
             }
         }
 

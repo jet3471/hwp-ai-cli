@@ -89,17 +89,16 @@ namespace HwpAiAssistant.Render
             {
                 foreach (string target in targetFiles)
                 {
-                    if (File.Exists(target) || Directory.Exists(target))
-                        throw new RenderFileExistsException(target,
-                            "The file already exists: " + target +
-                            ". Ask the user before replacing it, then call again with overwrite=true, or choose a new file name.");
+                    if (AtomicFileCommit.PathEntryExists(target))
+                        throw new RenderFileExistsException(target, HwpFileExistsException.FormatDefaultMessage(target));
                 }
             }
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            bool allowOverwrite = !opt.NoOverwrite;
             var fonts = new FontSet();
             if (ext == ".pdf")
             {
-                string tmp = full + ".tmp" + Guid.NewGuid().ToString("N");
+                string tmp = full + ".tmp." + Guid.NewGuid().ToString("N");
                 try
                 {
                     using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -132,7 +131,14 @@ namespace HwpAiAssistant.Render
                             pdf.Close();
                         }
                     }
-                    AtomicFileCommit.Commit(tmp, full);
+                    try
+                    {
+                        AtomicFileCommit.Commit(tmp, full, allowOverwrite);
+                    }
+                    catch (HwpFileExistsException fex)
+                    {
+                        throw new RenderFileExistsException(fex.TargetPath, fex.Message);
+                    }
                 }
                 finally
                 {
@@ -145,47 +151,83 @@ namespace HwpAiAssistant.Render
             {
                 int dpi = Math.Max(36, Math.Min(600, opt.Dpi));
                 float s = dpi / 7200f;
-                for (int idx = 0; idx < selected.Count; idx++)
+                var stagedTemps = new List<string>(selected.Count);
+                var committedFiles = !allowOverwrite ? new List<string>(selected.Count) : null;
+                try
                 {
-                    int n = selected[idx];
-                    var pg = pages[n - 1];
-                    int w = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Width * s)));
-                    int h = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Height * s)));
-                    string file = targetFiles[idx];
-                    using (var surface = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul)))
+                    for (int idx = 0; idx < selected.Count; idx++)
                     {
-                        if (surface == null)
-                            throw new InvalidOperationException("Failed to allocate rendering surface (" + w.ToString(CultureInfo.InvariantCulture) + "x" + h.ToString(CultureInfo.InvariantCulture) + ").");
-                        var canvas = surface.Canvas;
-                        canvas.Clear(SKColors.White);
-                        canvas.Scale(s);
-                        Painter.Paint(canvas, pg, fonts, doc);
-                        canvas.Flush();
-                        using (var img = surface.Snapshot())
-                        using (var data = img != null ? img.Encode(SKEncodedImageFormat.Png, 100) : null)
+                        int n = selected[idx];
+                        var pg = pages[n - 1];
+                        int w = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Width * s)));
+                        int h = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Height * s)));
+                        string file = targetFiles[idx];
+                        string tmpPng = file + ".tmp." + Guid.NewGuid().ToString("N");
+                        using (var surface = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul)))
                         {
-                            if (data == null)
-                                throw new InvalidOperationException("Failed to encode rendered page as PNG.");
-                            string tmpPng = file + ".tmp." + Guid.NewGuid().ToString("N");
-                            try
+                            if (surface == null)
+                                throw new InvalidOperationException("Failed to allocate rendering surface (" + w.ToString(CultureInfo.InvariantCulture) + "x" + h.ToString(CultureInfo.InvariantCulture) + ").");
+                            var canvas = surface.Canvas;
+                            canvas.Clear(SKColors.White);
+                            canvas.Scale(s);
+                            Painter.Paint(canvas, pg, fonts, doc);
+                            canvas.Flush();
+                            using (var img = surface.Snapshot())
+                            using (var data = img != null ? img.Encode(SKEncodedImageFormat.Png, 100) : null)
                             {
+                                if (data == null)
+                                    throw new InvalidOperationException("Failed to encode rendered page as PNG.");
+                                stagedTemps.Add(tmpPng);
                                 using (var fs = new FileStream(tmpPng, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                     data.SaveTo(fs);
-                                AtomicFileCommit.Commit(tmpPng, file);
-                            }
-                            finally
-                            {
-                                AtomicFileCommit.TryDeleteTemp(tmpPng);
                             }
                         }
                     }
-                    output.Files.Add(file);
-                    output.WrittenPages.Add(n);
+
+                    if (!allowOverwrite)
+                    {
+                        foreach (string target in targetFiles)
+                        {
+                            if (AtomicFileCommit.PathEntryExists(target))
+                                throw new RenderFileExistsException(target, HwpFileExistsException.FormatDefaultMessage(target));
+                        }
+                    }
+
+                    for (int idx = 0; idx < selected.Count; idx++)
+                    {
+                        string file = targetFiles[idx];
+                        AtomicFileCommit.Commit(stagedTemps[idx], file, allowOverwrite);
+                        if (committedFiles != null) committedFiles.Add(file);
+                        output.Files.Add(file);
+                        output.WrittenPages.Add(selected[idx]);
+                    }
+                }
+                catch (HwpFileExistsException fex)
+                {
+                    RollbackCommittedFiles(committedFiles);
+                    throw new RenderFileExistsException(fex.TargetPath, fex.Message);
+                }
+                catch
+                {
+                    RollbackCommittedFiles(committedFiles);
+                    throw;
+                }
+                finally
+                {
+                    for (int i = 0; i < stagedTemps.Count; i++)
+                        AtomicFileCommit.TryDeleteTemp(stagedTemps[i]);
                 }
             }
             output.Warnings.AddRange(doc.Warnings.Summaries());
             output.Warnings.AddRange(fonts.Warnings());
             return output;
+        }
+
+        private static void RollbackCommittedFiles(List<string> committedFiles)
+        {
+            if (committedFiles == null) return;
+            for (int i = committedFiles.Count - 1; i >= 0; i--)
+                AtomicFileCommit.TryDeleteTemp(committedFiles[i]);
         }
 
         private struct StoredSeg

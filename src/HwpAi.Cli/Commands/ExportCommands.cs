@@ -26,13 +26,18 @@ namespace HwpAiAssistant
             if (outExt != ".hwpx" && outExt != ".hwp" && outExt != ".hml")
                 return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unsupported export extension '" + outExt + "' for '" + outFile + "'. Supported formats: .hwpx, .hwp, .hml, .pdf, .png.");
             string outFullPath = Path.GetFullPath(outFile);
-            if (noOverwrite && (File.Exists(outFullPath) || Directory.Exists(outFullPath)))
-                return Fail(jsonMode, CliErrorCodes.FileExists,
-                    "The file already exists: " + outFullPath +
-                    ". Ask the user before replacing it, then call again with overwrite=true, or choose a new file name.");
+            if (noOverwrite && HwpFileExistsException.PathEntryExists(outFullPath))
+                return Fail(jsonMode, CliErrorCodes.FileExists, HwpFileExistsException.FormatDefaultMessage(outFullPath));
             var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
             doc.LoadFromFile(inFile);
-            doc.SaveToFile(outFile);
+            try
+            {
+                doc.SaveToFile(outFile, allowOverwrite: !noOverwrite);
+            }
+            catch (HwpFileExistsException fex)
+            {
+                return Fail(jsonMode, CliErrorCodes.FileExists, fex.Message);
+            }
             string inFullPath = Path.GetFullPath(inFile);
             if (jsonMode)
             {
@@ -81,6 +86,10 @@ namespace HwpAiAssistant
                     r = HwpAiAssistant.Render.HwpxRenderer.Render(source, outFile, new HwpAiAssistant.Render.RenderOptions { Dpi = dpi, Page = page, NoOverwrite = noOverwrite });
                 }
                 catch (HwpAiAssistant.Render.RenderFileExistsException fex)
+                {
+                    return Fail(jsonMode, CliErrorCodes.FileExists, fex.Message);
+                }
+                catch (HwpFileExistsException fex)
                 {
                     return Fail(jsonMode, CliErrorCodes.FileExists, fex.Message);
                 }

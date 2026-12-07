@@ -16,6 +16,7 @@ namespace HwpAiAssistant
         public List<string[]> Rows { get; set; }
         public string FirstNonEmptyCell { get; set; }
         public int EmptyCellCount { get; set; }
+        public int NestedTableCount { get; set; }
     }
 
     public static class HmlTableParser
@@ -106,6 +107,8 @@ namespace HwpAiAssistant
                 if (cells.Count > 0)
                     tInfo.Rows.Add(cells.ToArray());
             }
+            tInfo.NestedTableCount = tblEl.Descendants()
+                .Count(e => e.Name.LocalName.Equals("TABLE", StringComparison.OrdinalIgnoreCase));
             return tInfo;
         }
 
@@ -186,7 +189,9 @@ namespace HwpAiAssistant
                 {
                     if (cells.Count >= HwpSecurity.MaxTableCols || totalCells >= HwpSecurity.MaxTableCells)
                         throw new InvalidDataException("HML table dimensions exceed maximum allowed limits.");
-                    string cleanCell = StripBalancedTags(cellBody, "TABLE");
+                    int nestedCount;
+                    string cleanCell = StripBalancedTags(cellBody, "TABLE", out nestedCount);
+                    tInfo.NestedTableCount += nestedCount;
                     string cellText = ExtractPlainCharsFromHmlFragment(cleanCell).Replace("\r\n", " ").Replace("\n", " ").Trim();
                     if (string.IsNullOrEmpty(cellText))
                         tInfo.EmptyCellCount++;
@@ -255,8 +260,9 @@ namespace HwpAiAssistant
             return results;
         }
 
-        private static string StripBalancedTags(string xml, string tagName)
+        private static string StripBalancedTags(string xml, string tagName, out int strippedCount)
         {
+            strippedCount = 0;
             if (string.IsNullOrEmpty(xml)) return "";
             var sb = new StringBuilder(xml.Length);
             int pos = 0;
@@ -291,16 +297,23 @@ namespace HwpAiAssistant
                     {
                         if (depth == 0) sb.Append(xml, lastEmit, lt - lastEmit);
                         depth++;
+                        if (depth > HwpSecurity.MaxNestingDepth)
+                            throw new InvalidDataException("HML tag nesting exceeds maximum allowed depth.");
+                        strippedCount++;
                     }
                     else if (isClose && depth > 0)
                     {
                         depth--;
                         if (depth == 0) lastEmit = gt + 1;
                     }
-                    else if (selfClosing && depth == 0)
+                    else if (selfClosing)
                     {
-                        sb.Append(xml, lastEmit, lt - lastEmit);
-                        lastEmit = gt + 1;
+                        if (depth == 0)
+                        {
+                            sb.Append(xml, lastEmit, lt - lastEmit);
+                            lastEmit = gt + 1;
+                        }
+                        strippedCount++;
                     }
                 }
                 pos = gt + 1;

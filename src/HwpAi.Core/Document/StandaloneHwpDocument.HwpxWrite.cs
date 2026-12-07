@@ -16,12 +16,12 @@ namespace HwpAiAssistant
 {
     public partial class StandaloneHwpDocument
     {
-        internal static void CommitTempFileAtomically(string tempPath, string targetPath)
+        internal static void CommitTempFileAtomically(string tempPath, string targetPath, bool allowOverwrite = true)
         {
-            AtomicFileCommit.Commit(tempPath, targetPath);
+            AtomicFileCommit.Commit(tempPath, targetPath, allowOverwrite);
         }
 
-        private void SaveHwpx(string path)
+        private void SaveHwpx(string path, bool allowOverwrite)
         {
             string headerXml;
             SortedDictionary<int, string> losslessSections;
@@ -72,14 +72,11 @@ namespace HwpAiAssistant
                         writeTracked(zip, kv.Key, kv.Value, CompressionLevel.Fastest);
                     }
                 }
-                CommitTempFileAtomically(tempPath, path);
+                CommitTempFileAtomically(tempPath, path, allowOverwrite);
             }
             finally
             {
-                if (File.Exists(tempPath))
-                {
-                    try { File.Delete(tempPath); } catch { }
-                }
+                AtomicFileCommit.TryDeleteTemp(tempPath);
             }
         }
 

@@ -18,12 +18,16 @@ namespace HwpAiAssistant
             string text = GetOpt(args, "--text");
             string rowsSpec = GetOpt(args, "--table");
             string tpl = GetOpt(args, "--template");
+            bool noOverwrite = HasFlag(args, "--no-overwrite");
+            if (!string.IsNullOrEmpty(tpl) && !SupportedTemplates.Contains(tpl))
+                return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unknown template '" + tpl + "'. Supported templates: official, report, minutes, paper2col.");
+            string fullPath = Path.GetFullPath(file);
+            if (noOverwrite && HwpFileExistsException.PathEntryExists(fullPath))
+                return Fail(jsonMode, CliErrorCodes.FileExists, HwpFileExistsException.FormatDefaultMessage(fullPath));
 
             var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
             if (!string.IsNullOrEmpty(tpl))
             {
-                if (!SupportedTemplates.Contains(tpl))
-                    return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unknown template '" + tpl + "'. Supported templates: official, report, minutes, paper2col.");
                 doc.ApplyDocumentTemplate(tpl);
             }
             else
@@ -43,8 +47,7 @@ namespace HwpAiAssistant
             }
 
             ApplyCliPageSetupOptions(doc, args);
-            doc.SaveToFile(file);
-            string fullPath = Path.GetFullPath(file);
+            doc.SaveToFile(file, allowOverwrite: !noOverwrite);
             if (jsonMode)
             {
                 int pCount = doc.Blocks.Count(b => b.Kind == StandaloneBlockKind.Paragraph);
@@ -64,15 +67,18 @@ namespace HwpAiAssistant
         private static int RunTemplate(string[] args, bool jsonMode, bool forceMode)
         {
             if (args.Length < 2)
-                return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai template <file> --type <official|report|minutes|paper2col>");
+                return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai template <file> --type <official|report|minutes|paper2col> [--no-overwrite]");
             string file = args[1];
             string tpl = GetOpt(args, "--type") ?? "official";
+            bool noOverwrite = HasFlag(args, "--no-overwrite");
             if (!SupportedTemplates.Contains(tpl))
                 return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unknown template type '" + tpl + "'. Supported types: official, report, minutes, paper2col.");
+            string fullPath = Path.GetFullPath(file);
+            if (noOverwrite && HwpFileExistsException.PathEntryExists(fullPath))
+                return Fail(jsonMode, CliErrorCodes.FileExists, HwpFileExistsException.FormatDefaultMessage(fullPath));
             var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
             doc.ApplyDocumentTemplate(tpl);
-            doc.SaveToFile(file);
-            string fullPath = Path.GetFullPath(file);
+            doc.SaveToFile(file, allowOverwrite: !noOverwrite);
             if (jsonMode)
             {
                 Console.WriteLine(string.Format(CultureInfo.InvariantCulture,

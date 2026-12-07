@@ -518,6 +518,11 @@ namespace HwpAiAssistant
 
         public void SaveToFile(string path)
         {
+            SaveToFile(path, allowOverwrite: true);
+        }
+
+        public void SaveToFile(string path, bool allowOverwrite)
+        {
             if (string.IsNullOrEmpty(path))
                 throw new ArgumentException("Output file path is empty.");
 
@@ -526,31 +531,34 @@ namespace HwpAiAssistant
             if (ext != ".hwpx" && ext != ".hwp" && ext != ".hml")
                 throw new ArgumentException("Unsupported document extension '" + ext + "'. Supported formats: .hwpx, .hwp, .hml.");
 
+            if (!allowOverwrite && AtomicFileCommit.PathEntryExists(fullPath))
+                throw new HwpFileExistsException(fullPath);
+
             string dir = System.IO.Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
             if (ext == ".hwpx")
             {
-                SaveHwpx(fullPath);
+                SaveHwpx(fullPath, allowOverwrite);
                 FilePath = fullPath;
             }
             else if (ext == ".hwp")
             {
-                SaveHwp5(fullPath);
+                SaveHwp5(fullPath, allowOverwrite);
                 FilePath = fullPath;
             }
             else
             {
-                SaveHml(fullPath);
+                SaveHml(fullPath, allowOverwrite);
                 FilePath = fullPath;
             }
         }
 
-        private void SaveHml(string path)
+        private void SaveHml(string path, bool allowOverwrite)
         {
             EnsureNoContentLossForModelSave(".hml");
-            AtomicFileCommit.WriteTextAtomically(path, BuildHml2XString(), new UTF8Encoding(false));
+            AtomicFileCommit.WriteTextAtomically(path, BuildHml2XString(), new UTF8Encoding(false), allowOverwrite);
         }
     }
 }

@@ -288,7 +288,7 @@ namespace HwpAiAssistant
                 Blocks.Add(StandaloneDocBlock.CreateTable(tableRows));
         }
 
-        private void SaveHwp5(string path)
+        private void SaveHwp5(string path, bool allowOverwrite)
         {
             EnsureNoContentLossForModelSave(".hwp");
             string tempPath = path + ".tmp." + Guid.NewGuid().ToString("N");
@@ -375,14 +375,11 @@ namespace HwpAiAssistant
                     }
                     root.Flush();
                 }
-                CommitTempFileAtomically(tempPath, path);
+                CommitTempFileAtomically(tempPath, path, allowOverwrite);
             }
             finally
             {
-                if (File.Exists(tempPath))
-                {
-                    try { File.Delete(tempPath); } catch { }
-                }
+                AtomicFileCommit.TryDeleteTemp(tempPath);
             }
         }
 

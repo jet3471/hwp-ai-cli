@@ -12,8 +12,8 @@ namespace HwpAiAssistant
     {
         private static readonly string[] CliUsageLines =
         {
-            "  hwp-ai create <file> [--text \"...\"] [--table \"...\"] [--template official|report|minutes|paper2col] [--json]   # Create a new document (.hwpx/.hwp/.hml)",
-            "  hwp-ai template <file> --type <official|report|minutes|paper2col> [--json]   # Create a document from a built-in template",
+            "  hwp-ai create <file> [--text \"...\"] [--table \"...\"] [--template official|report|minutes|paper2col] [--no-overwrite] [--json]   # Create a new document (.hwpx/.hwp/.hml)",
+            "  hwp-ai template <file> --type <official|report|minutes|paper2col> [--no-overwrite] [--json]   # Create a document from a built-in template",
             "  hwp-ai page-setup <file> [--paper A4|B5|A3|Letter|...] [--orientation portrait|landscape] [--preset default|narrow|wide|official|report] [--top 20] [--bottom 15] [--left 30] [--right 30] [--header 15] [--footer 15] [--gutter 0] [--json]   # Configure paper size, orientation, and margins (mm)",
             "  hwp-ai columns <file> --count <1..4> [--gap 8.0] [--line] [--json]   # Configure multi-column layout (1..4 columns), gap (mm), and divider line",
             "  hwp-ai header-footer <file> [--header \"...\"] [--footer \"...\"] [--page-number bottom-center|bottom-right|top-right|none] [--num-format DIGIT|CIRCLED_DIGIT|ROMAN_CAPITAL|HANGUL_SYLLABLE] [--header-align left|center|right] [--footer-align left|center|right] [--header-line \"SOLID:0.4:#1F3864\"|none] [--hide-first|--show-first] [--json]   # Configure header, footer, and page numbering",
@@ -27,7 +27,7 @@ namespace HwpAiAssistant
             "  hwp-ai cell <file> [--table 0] [--row \"*|0|1-3\"] [--col \"*|0,2\"] [--text \"...\"] [--bg \"#EEF3F8\"] [--bold|--no-bold] [--align left|center|right] [--valign top|center|bottom] [--size 10] [--color \"#000000\"] [--font \"...\"] [--border \"TYPE:width:#RRGGBB\"|none] [--outline \"...\"] [--border-left|--border-right|--border-top|--border-bottom \"...\"] [--json]   # Format selected table cells",
             "  hwp-ai field <file> (--match \"@placeholder\" [--all] [--paragraph N] | --table T --row R --col C [--match \"@placeholder\"] | --paragraph N) [--name \"fieldName\"] --direction \"prompt in the document language\" [--help-text \"help\"] [--value \"initial\"] [--json]   # Create HWP click-here (CLICK_HERE) fields",
             "  hwp-ai fields <file> [--json]                              # List click-here fields and values in the document",
-            "  hwp-ai fill <file> --set \"name=value\" [--set ...] [--from values.txt] [--encoding utf-8|cp949] [--out filled.hwpx] [--allow-missing] [--json]   # Fill click-here fields with values",
+            "  hwp-ai fill <file> --set \"name=value\" [--set ...] [--from values.txt] [--encoding utf-8|cp949] [--out filled.hwpx] [--no-overwrite] [--allow-missing] [--json]   # Fill click-here fields with values",
             "  hwp-ai footnote <file> --text \"note text\" [--type FOOTNOTE|ENDNOTE] [--json]   # Append a footnote or endnote",
             "  hwp-ai insert-text <file> --text \"...\" [--after \"anchor\"] [--json]   # Insert paragraph(s) after matching anchor text or at the end",
             "  hwp-ai replace <file> --old \"search\" --new \"replacement\" [--nth N] [--json]   # Find and replace text across paragraphs and tables (--nth: only the Nth occurrence, .hwpx)",
@@ -75,7 +75,7 @@ namespace HwpAiAssistant
             Console.WriteLine("  - The 'cli' prefix is optional (e.g., 'hwp-ai create a.hwpx' and 'hwp-ai cli create a.hwpx' are identical).");
             Console.WriteLine("  - <file> must immediately follow the command name.");
             Console.WriteLine("  - Pass --json to any command for a single structured JSON response on stdout.");
-            Console.WriteLine("  - A save that would drop content the engine does not model (text boxes, shapes, pictures, unknown elements) fails with E_CONTENT_LOSS; pass --force to save anyway.");
+            Console.WriteLine("  - A save that would drop content the engine does not model (text boxes, shapes, pictures, nested HML tables, unknown elements) fails with E_CONTENT_LOSS; pass --force to save anyway.");
             Console.WriteLine("  - Exit codes: 0=ok, 1=usage/invalid option, 2=unsupported, 3=file/document I/O error, 4=target/constraint error.");
             Console.WriteLine();
             // Hancom's HWP format specification terms require this sentence in the help (see NOTICE).

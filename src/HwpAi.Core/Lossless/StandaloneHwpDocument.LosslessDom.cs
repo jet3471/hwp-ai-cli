@@ -42,6 +42,8 @@ namespace HwpAiAssistant
         private readonly Dictionary<string, int> _unmodeledHwp5RecordCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         // HWP 5.0 records that only carry formatting the model simplifies (char shapes, section/column definitions): saving warns.
         private readonly Dictionary<string, int> _simplifiedHwp5RecordCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        // HML elements that carry document content the model cannot represent (nested tables, objects, notes, fields): saving blocks.
+        private readonly Dictionary<string, int> _unmodeledHmlElementCounts = new Dictionary<string, int>(StringComparer.Ordinal);
 
         [ThreadStatic] private static List<string> _saveWarnings;
 
@@ -75,6 +77,7 @@ namespace HwpAiAssistant
             _loadedHwpxElementCounts.Clear();
             _unmodeledHwp5RecordCounts.Clear();
             _simplifiedHwp5RecordCounts.Clear();
+            _unmodeledHmlElementCounts.Clear();
             _nextHwpxParaId = 1000001;
             _hwpxBindingMismatchReason = null;
             _loadedFromHwp5PreviewFallback = false;
@@ -517,6 +520,15 @@ namespace HwpAiAssistant
             }
         }
 
+        private void RecordUnmodeledHmlElement(string name, int count = 1)
+        {
+            if (string.IsNullOrEmpty(name) || count <= 0)
+                return;
+            int cur;
+            _unmodeledHmlElementCounts.TryGetValue(name, out cur);
+            _unmodeledHmlElementCounts[name] = cur + count;
+        }
+
         private void EnsureNoContentLossForModelSave(string targetFormatLabel)
         {
             if (_loadedFromHwp5PreviewFallback)
@@ -530,6 +542,11 @@ namespace HwpAiAssistant
                     losses.Add(kv.Key + ": " + kv.Value.ToString(CultureInfo.InvariantCulture));
             }
             foreach (var kv in _unmodeledHwp5RecordCounts.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                if (kv.Value > 0)
+                    losses.Add(kv.Key + ": " + kv.Value.ToString(CultureInfo.InvariantCulture));
+            }
+            foreach (var kv in _unmodeledHmlElementCounts.OrderBy(k => k.Key, StringComparer.Ordinal))
             {
                 if (kv.Value > 0)
                     losses.Add(kv.Key + ": " + kv.Value.ToString(CultureInfo.InvariantCulture));
@@ -611,7 +628,7 @@ namespace HwpAiAssistant
                         "Model block {0} ({1}) is not bound to HWPX section XML; refusing to save.", i, b.Kind));
                 }
             }
-            if (_unmodeledHwp5RecordCounts.Count > 0 || _simplifiedHwp5RecordCounts.Count > 0)
+            if (_unmodeledHwp5RecordCounts.Count > 0 || _simplifiedHwp5RecordCounts.Count > 0 || _unmodeledHmlElementCounts.Count > 0)
             {
                 EnsureNoContentLossForModelSave(".hwpx");
             }
