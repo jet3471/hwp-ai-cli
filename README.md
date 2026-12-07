@@ -4,7 +4,7 @@
 
 Make, read, and edit Korean Hangul documents (`.hwp`, `.hwpx`, `.hml`) just by asking your AI app (Claude, Cursor, Codex, etc.). Hangul does not need to be installed on your computer. Works on Windows, Mac, and Linux.
 
-![Claude Code makes a meeting notice with hwp-ai: each command on the left changes the page on the right](docs/media/demo.webp)
+![Claude Code makes a meeting notice with hwp-ai: each command on the left changes the page on the right](docs/media/demo.gif)
 
 Real-workflow demo: asking an AI to create and format a meeting notice, then opening the result in Hangul.
 
