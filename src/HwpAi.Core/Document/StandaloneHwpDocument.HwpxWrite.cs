@@ -722,7 +722,7 @@ namespace HwpAiAssistant
 
         private const string DefaultHwpxVersionXml =
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?>" +
-            "<hv:HCFVersion xmlns:hv=\"http://www.hancom.co.kr/hwpml/2011/version\" tagetApplication=\"WORDPROCESSOR\" major=\"5\" minor=\"1\" micro=\"1\" buildNumber=\"0\" os=\"1\" xmlVersion=\"1.5\" application=\"hwp-ai\" appVersion=\"0.4.0\"/>";
+            "<hv:HCFVersion xmlns:hv=\"http://www.hancom.co.kr/hwpml/2011/version\" tagetApplication=\"WORDPROCESSOR\" major=\"5\" minor=\"1\" micro=\"1\" buildNumber=\"0\" os=\"1\" xmlVersion=\"1.5\" application=\"hwp-ai\" appVersion=\"0.4.1\"/>";
 
         private const string DefaultHwpxSettingsXml =
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?>" +

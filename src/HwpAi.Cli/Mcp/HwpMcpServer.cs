@@ -15,7 +15,7 @@ namespace HwpAiAssistant
     public static partial class HwpMcpServer
     {
         private const string ServerName = "hwp-ai";
-        private const string ServerVersion = "0.4.0";
+        private const string ServerVersion = "0.4.1";
         private const string DefaultProtocolVersion = "2025-06-18";
         private static readonly string[] SupportedProtocolVersions = { "2025-06-18", "2025-03-26", "2024-11-05" };
         private const int ChildTimeoutMs = 120000;

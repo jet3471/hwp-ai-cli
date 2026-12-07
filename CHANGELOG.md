@@ -2,7 +2,7 @@
 
 All notable changes to `hwp-ai` are listed here. Dates are in KST.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-07
 
 ### Fixed
 - **Backup preservation & non-destructive atomic commits (P1/P2)**: Saving `.hwpx`, `.hwp`, `.hml`, `.pdf`, or `.png` files no longer touches or deletes an existing `<file>.bak` file, and `AtomicFileCommit` never falls back to destructive in-place `File.Copy(..., overwrite: true)`. Cross-directory commits stage into a same-directory temp file first before atomic replacement (`File.Replace(..., null, true)` / same-directory `File.Move(..., overwrite: true)` on Windows; POSIX `rename(2)` on Linux/macOS), leaving existing targets untouched on failure.
