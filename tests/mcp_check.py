@@ -129,10 +129,33 @@ try:
     check(res is not None and res["isError"] is True and err_code(res) == "E_NO_MATCH", "replace without match: %r" % res)
     res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.pdf"})
     check(ok(res) and open(os.path.join(ROOT_LOCAL, "doc.pdf"), "rb").read(5) == b"%PDF-", "export to pdf: %r" % res)
+    res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.pdf"})
+    check(res is not None and res["isError"] is True and err_code(res) == "E_FILE_EXISTS", "export over existing pdf without overwrite: %r" % res)
+    res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.pdf", "overwrite": True})
+    check(ok(res), "export over existing pdf with overwrite=True: %r" % res)
     res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.png", "page": 1, "dpi": 72})
     check(ok(res) and open(os.path.join(ROOT_LOCAL, "doc.png"), "rb").read(4) == b"\x89PNG", "export page 1 to png: %r" % res)
-    res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.png", "page": 99})
+    res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.png", "page": 1, "dpi": 72})
+    check(res is not None and res["isError"] is True and err_code(res) == "E_FILE_EXISTS", "export over existing png without overwrite: %r" % res)
+    res, _ = call("hwp_export", {"file": "doc.hwpx", "out": "doc.png", "page": 99, "overwrite": True})
     check(err_code(res) == "E_INVALID_OPTION", "export of a page past the end: %r" % res)
+
+    # Multi-page PNG export overwrite protection: checks all actual page files before writing page 1.
+    long_rows = "\n".join(["ColA|ColB"] + ["row %d|%d" % (i, i) for i in range(60)])
+    res, _ = call("hwp_create", {"file": "multi.hwpx", "text": "Multi-page doc", "table": long_rows})
+    check(ok(res), "hwp_create multi-page doc: %r" % res)
+    mp1 = os.path.join(ROOT_LOCAL, "mp-1.png")
+    mp2 = os.path.join(ROOT_LOCAL, "mp-2.png")
+    with open(mp2, "wb") as f:
+        f.write(b"KEEP_EXISTING_MP2")
+    res, _ = call("hwp_export", {"file": "multi.hwpx", "out": "mp.png", "dpi": 72})
+    check(res is not None and res["isError"] is True and err_code(res) == "E_FILE_EXISTS" and not os.path.exists(mp1) and open(mp2, "rb").read() == b"KEEP_EXISTING_MP2",
+          "multi-page png export without overwrite must refuse when mp-2.png exists and not write partial mp-1.png: %r" % res)
+    res, _ = call("hwp_export", {"file": "multi.hwpx", "out": "mp.png", "dpi": 72, "overwrite": True})
+    check(ok(res) and os.path.isfile(mp1) and open(mp2, "rb").read(4) == b"\x89PNG", "multi-page png export with overwrite=True: %r" % res)
+    res, _ = call("hwp_export", {"file": "multi.hwpx", "out": "mp.png", "dpi": 72})
+    check(res is not None and res["isError"] is True and err_code(res) == "E_FILE_EXISTS", "second multi-page png export without overwrite: %r" % res)
+
     res, _ = call("hwp_read", {"file": "missing.hwpx"})
     check(res is not None and res["isError"] is True and err_code(res) == "E_FILE_NOT_FOUND", "read of a missing file: %r" % res)
 

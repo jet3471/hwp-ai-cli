@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rid: linux-x64, os: ubuntu-latest,  kind: linux }
+          - { rid: win-x64,   os: windows-latest, kind: windows }
+          - { rid: osx-arm64, os: macos-15,       kind: macos }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Publish single-file binary
+        run: |
+          dotnet publish src/HwpAi.Cli -c Release -r ${{ matrix.rid }} --self-contained true \
+            -p:PublishSingleFile=true -nologo -o out/${{ matrix.rid }}
+          rm -f out/${{ matrix.rid }}/*.pdb
+
+      - name: Sign (macOS, ad-hoc)
+        if: matrix.kind == 'macos'
+        run: |
+          codesign --force --sign - out/${{ matrix.rid }}/hwp-ai
+          codesign --verify --verbose out/${{ matrix.rid }}/hwp-ai
+
+      - name: Smoke test
+        run: |
+          B=out/${{ matrix.rid }}/hwp-ai
+          [ -f "$B.exe" ] && B="$B.exe"
+          chmod +x "$B" 2>/dev/null || true
+          bash tests/smoke.sh "$B"
+
+      - name: Full test suite (Linux)
+        if: matrix.kind == 'linux'
+        run: |
+          mkdir -p bin && cp out/${{ matrix.rid }}/hwp-ai bin/hwp-ai
+          bash tests/run.sh
+
+      - name: Native test suites (macOS)
+        if: matrix.kind == 'macos'
+        run: |
+          B="$PWD/out/${{ matrix.rid }}/hwp-ai"
+          chmod +x "$B"
+          mkdir -p tests/tmp/mac_mcp tests/tmp/mac_home tests/tmp/mac_render tests/tmp/mac_sec tests/tmp/mac_pres tests/tmp/mac_reg
+          python3 tests/mcp_check.py "$B" "$PWD/tests/tmp/mac_mcp" "$PWD/tests/tmp/mac_mcp"
+          python3 tests/setup_check.py "$B" "$PWD/tests/tmp/mac_home" "$PWD/tests/tmp/mac_home" macos
+          python3 tests/render_check.py "$B" tests/tmp/mac_render
+          python3 tests/security_check.py "$B" tests/tmp/mac_sec
+          python3 tests/preservation_check.py "$B" tests/tmp/mac_pres
+          python3 tests/regression_check.py "$B" tests/tmp/mac_reg
+
+      - name: Native test suites (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        run: |
+          $env:PYTHONUTF8 = "1"
+          $env:PYTHONIOENCODING = "utf-8"
+          $bin = (Resolve-Path "out/${{ matrix.rid }}/hwp-ai.exe").Path
+          New-Item -ItemType Directory -Force tests/tmp/win_mcp, tests/tmp/win_home, tests/tmp/win_render, tests/tmp/win_sec, tests/tmp/win_pres, tests/tmp/win_reg | Out-Null
+          $mcp = (Resolve-Path tests/tmp/win_mcp).Path
+          $home2 = (Resolve-Path tests/tmp/win_home).Path
+          python tests/mcp_check.py $bin $mcp $mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/setup_check.py $bin $home2 $home2 windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/render_check.py $bin tests/tmp/win_render
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/security_check.py $bin tests/tmp/win_sec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/preservation_check.py $bin tests/tmp/win_pres
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/regression_check.py $bin tests/tmp/win_reg
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

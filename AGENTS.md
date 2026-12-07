@@ -25,7 +25,7 @@
    | `0` | Success | None |
    | `1` | Usage or invalid option | `E_USAGE`, `E_INVALID_OPTION` |
    | `2` | Unsupported command or format | `E_UNSUPPORTED` |
-   | `3` | File or document I/O error | `E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO` |
+   | `3` | File or document I/O error | `E_FILE_NOT_FOUND`, `E_FILE_EXISTS`, `E_INVALID_DOCUMENT`, `E_IO` |
    | `4` | Target lookup or edit constraint error | `E_NO_MATCH`, `E_FIELD_NOT_FOUND`, `E_FIELD_CONFLICT`, `E_TABLE_INDEX`, `E_CELL_INDEX`, `E_PARAGRAPH_INDEX`, `E_CONTENT_LOSS` |
 
 4. **Editing keeps what the engine does not model.**
@@ -53,7 +53,7 @@
 
 9. **MCP clients use `hwp-ai mcp`.**
    - Agents with a shell should call the CLI directly as described here. Clients without a shell can start `hwp-ai mcp --root <dir>` and use the same commands as MCP tools (`hwp_read`, `hwp_fill`, `hwp_command`, ...). The rules above still apply; see [`docs/cli-reference.md`](docs/cli-reference.md#223b-mcp).
-   - The MCP server only opens document files with the extensions `.hwpx`, `.hwp` and `.hml`; `hwp_export` also writes `.pdf` and `.png`. Paths outside `--root` are refused.
+   - The MCP server only opens document files with the extensions `.hwpx`, `.hwp` and `.hml`; `hwp_export` also writes `.pdf` and `.png`. Paths outside `--root` are refused. `hwp_create`, `hwp_fill --out`, and `hwp_export` (including every page file written by multi-page `.png` export) refuse to overwrite existing files (`E_FILE_EXISTS`) unless `overwrite: true` is passed after user confirmation.
    - `hwp_command` does not offer `sign-image` and refuses the `--image` option (the picture could come from any path). It also refuses `--force` inside `args`; use the separate `force` parameter, and only after the user accepts the `E_CONTENT_LOSS` loss. Run `sign-image` through the CLI instead.
 
 ---

@@ -2,6 +2,31 @@
 
 All notable changes to `hwp-ai` are listed here. Dates are in KST.
 
+## [Unreleased]
+
+### Fixed
+- **Backup preservation & non-destructive atomic commits (P1/P2)**: Saving `.hwpx`, `.hwp`, `.hml`, `.pdf`, or `.png` files no longer touches or deletes an existing `<file>.bak` file, and `AtomicFileCommit` never falls back to destructive in-place `File.Copy(..., overwrite: true)`. Cross-directory commits stage into a same-directory temp file first before atomic replacement (`File.Replace(..., null, true)` / same-directory `File.Move(..., overwrite: true)` on Windows; POSIX `rename(2)` on Linux/macOS), leaving existing targets untouched on failure.
+- **Race-free `--no-overwrite` & MCP overwrite protection (P1)**: `AtomicFileCommit.Commit(..., allowOverwrite: false)` enforces overwrite refusal atomically in the kernel (POSIX `link(2)` with atomic `FileMode.CreateNew` fallback; Windows same-directory `MoveFileExW` without replace; dangling symlink detection), mapped to `HwpFileExistsException` -> `E_FILE_EXISTS` (exit code `3`). Wired across CLI `create`, `template`, `fill`, and `export` (including multi-page `.png` rollback of only newly committed pages on concurrent conflicts) as well as MCP `hwp_create`, `hwp_fill`, `hwp_export` (default `overwrite: false`), and `hwp_command` (`template` / `--out`).
+- **HML document-order parsing & nested-table content-loss guard (P1/P2)**: `LoadHmlString` and `HmlTableParser` traverse HWPML XML in document order with nested-table depth handling (preserving `[paragraph, table, paragraph]` order across edits and round-trips) and record nested `<TABLE>` elements and unmodeled HWPML body elements so saves refuse with `E_CONTENT_LOSS` (exit code `4`) unless `--force` is passed (emitting `W_CONTENT_DROPPED`).
+- **Core & CLI hardening**:
+  - HWPX section parsing uses `XDocument` directly and verifies model-to-XML block binding before lossless save.
+  - HWP 5.0 writes proper 16-byte inline TAB controls and preserves text after tabs; malformed/truncated HWP 5.0 records and non-HWP OLE containers fail with `E_INVALID_DOCUMENT`, and `PrvText`-only fallback loads cannot be saved over the original file.
+  - `.hwpx`/`.hwp`/`.hml` extension whitelist is enforced in `SaveToFile` and CLI in-place commands (`E_INVALID_OPTION`).
+  - Lossless multi-paragraph table cell `replace` preserves blank lines, whitespace changes, and `CLICK_HERE` fields while stripping invalid XML characters on every replace path and returning exact replacement counts.
+  - `page-setup`, `columns`, `header-footer`, `footnote`, and `set-table` now require an existing file (`E_FILE_NOT_FOUND`) instead of creating blank files.
+  - Text file loading honors UTF-8/UTF-16/UTF-32 BOMs and XML `encoding="..."` declarations with strict UTF-8 fallback; `fill --from` supports explicit `--encoding` with `E_INVALID_OPTION` validation.
+  - Strict validation added for `#RRGGBB` hex colors (rejecting trailing newlines), alignments, `--page-number`, `--num-format`, `columns --count` (`1..4`), and `--orientation`.
+  - Targeted `replace --nth` and `sign-image` match across adjacent `<hp:run>` nodes within a paragraph without bridging across `<hp:lineBreak/>` or `<hp:tab/>`.
+  - MCP child timeouts confirm process termination and cancel/drain stream readers; Windows `setup --root` trims trailing separators from non-root paths while `CmdArg` rejects unsafe trailing backslashes.
+
+### Added
+- **Public preservation test suite**: Added zero-PII realistic public Korean HWPX form/report fixtures (`tests/fixtures/public-forms/`) and `tests/preservation_check.py`, verifying before/after style, `header.xml` append-only integrity, stored `linesegarray`, `BinData`, and unmodeled object preservation (`hp:rect`, `hp:drawText`, `hp:pic`, `hp:equation`, `hp:line`, `hp:ellipse`, `hp:container`, `hp:bookmark`) plus `.hwp`/`.hml` `E_CONTENT_LOSS` enforcement in public CI without requiring private `tests/corpus`.
+- **Regression test suite & PR CI**: Added `tests/regression_check.py` (`.bak` preservation, `export --no-overwrite` including multi-page PNG, HML round-trip order, and core/CLI edge cases) and `.github/workflows/ci.yml` running Linux, Windows, and macOS checks on every PR.
+- **CLI `--no-overwrite` on `create`, `template`, `fill`, and `export`**: Atomically refuses overwriting existing output targets (including dangling symlinks and all actual page files for multi-page PNG) with `E_FILE_EXISTS` (exit code `3`).
+
+### Changed
+- **Modular architecture refactoring**: Split the monolithic `HwpStandalone.cs`, `HwpStandaloneLossless.cs`, `HwpxRenderer.cs`, `HwpStandaloneProgram.cs`, `HwpMcpServer.cs`, and `HwpSetup.cs` into cohesive `Internal/`, `Document/`, `Lossless/`, `Targeted/`, `Render/`, `Commands/`, `Mcp/`, and `Setup/` modules while unifying ZIP/OLE/XML/JSON/atomic-commit primitives with zero public API changes.
+
 ## [0.4.0] - 2026-11-22
 
 ### Fixed

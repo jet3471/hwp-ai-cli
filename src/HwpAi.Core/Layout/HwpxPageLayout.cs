@@ -138,87 +138,39 @@ namespace HwpAiAssistant.Layout
 
         public static LayoutResult Analyze(string path, bool verify)
         {
-            using (var zip = ZipFile.OpenRead(path))
+            HwpxPackageContents pkg = HwpxPackageReader.Read(path);
+            if (pkg.HeaderBytes == null) throw new InvalidDataException("Contents/header.xml not found; not an .hwpx document.");
+            if (pkg.Sections.Count == 0) throw new InvalidDataException("No Contents/sectionN.xml found.");
+
+            var ctx = new Ctx { Verify = verify };
+            ParseHeader(LoadXml(pkg.HeaderBytes, pkg.HeaderEntryName), ctx);
+
+            var result = new LayoutResult();
+            int page = 0;
+            int si = 0;
+            foreach (var kv in pkg.Sections)
             {
-                if (zip.Entries.Count > HwpSecurity.MaxArchiveEntries)
-                    throw new InvalidDataException("HWPX package contains too many entries.");
-
-                var seenEntries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                byte[] headerBytes = null;
-                string headerName = "Contents/header.xml";
-                var sectionEntries = new SortedDictionary<int, KeyValuePair<string, byte[]>>();
-                long remainingTotalBytes = HwpSecurity.MaxTotalDocumentBytes;
-
-                foreach (var entry in zip.Entries)
-                {
-                    string normName;
-                    if (!HwpSecurity.IsSafeZipEntryPath(entry.FullName, out normName))
-                        throw new InvalidDataException("Unsafe archive entry path: " + entry.FullName);
-                    if (normName.EndsWith("/"))
-                    {
-                        if (entry.Length == 0) continue;
-                        throw new InvalidDataException("Invalid archive directory entry: " + normName);
-                    }
-                    if (!seenEntries.Add(normName))
-                    {
-                        if (HwpSecurity.IsCoreHwpxEntry(normName))
-                            throw new InvalidDataException("Duplicate core archive entry: " + normName);
-                        continue;
-                    }
-
-                    if (normName.Equals("Contents/header.xml", StringComparison.OrdinalIgnoreCase))
-                    {
-                        headerName = normName;
-                        headerBytes = HwpSecurity.ReadArchiveEntryWithLimit(entry, HwpSecurity.MaxXmlBytes, ref remainingTotalBytes);
-                    }
-                    else
-                    {
-                        var m = Regex.Match(normName, @"^Contents/section(\d+)\.xml$", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (m.Success)
-                        {
-                            int secIdx;
-                            if (int.TryParse(m.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out secIdx))
-                            {
-                                byte[] secBytes = HwpSecurity.ReadArchiveEntryWithLimit(entry, HwpSecurity.MaxXmlBytes, ref remainingTotalBytes);
-                                sectionEntries[secIdx] = new KeyValuePair<string, byte[]>(normName, secBytes);
-                            }
-                        }
-                    }
-                }
-
-                if (headerBytes == null) throw new InvalidDataException("Contents/header.xml not found; not an .hwpx document.");
-                if (sectionEntries.Count == 0) throw new InvalidDataException("No Contents/sectionN.xml found.");
-
-                var ctx = new Ctx { Verify = verify };
-                ParseHeader(LoadXml(headerBytes, headerName), ctx);
-
-                var result = new LayoutResult();
-                int page = 0;
-                int si = 0;
-                foreach (var kv in sectionEntries)
-                {
-                    XDocument sec = LoadXml(kv.Value.Value, kv.Value.Key);
-                    if (sec.Root == null) throw new InvalidDataException(kv.Value.Key + " has no root element.");
-                    page = LayoutSection(sec.Root, si, page, ctx, result);
-                    si++;
-                }
-                result.Pages = page;
-                result.FloatingObjectsIgnored = ctx.Floating;
-                result.UnknownFonts = ctx.UnknownFonts.Count;
-                if (result.ComputedParagraphs > 0)
-                    result.Warnings.Add("W_LAYOUT_ESTIMATED: " + result.ComputedParagraphs.ToString(CultureInfo.InvariantCulture) +
-                        " paragraph(s) have no stored layout and were measured; page breaks near them are estimates.");
-                if (ctx.Floating > 0)
-                    result.Warnings.Add("W_FLOATING_IGNORED: " + ctx.Floating.ToString(CultureInfo.InvariantCulture) +
-                        " floating object(s) (text wrap around, behind or in front of text) were not used in measured paragraphs.");
-                if (ctx.UnknownFonts.Count > 0)
-                    result.Warnings.Add("W_FONT_SUBSTITUTED: no width table for: " + string.Join(", ", ctx.UnknownFonts.OrderBy(x => x)) + ".");
-                foreach (var t in result.Tables.Where(t => t.EndPage > t.StartPage))
-                    result.Warnings.Add("W_TABLE_SPLIT: table in section " + t.Section.ToString(CultureInfo.InvariantCulture) +
-                        ", paragraph " + t.Paragraph.ToString(CultureInfo.InvariantCulture) + " spans pages " +
-                        t.StartPage.ToString(CultureInfo.InvariantCulture) + "-" + t.EndPage.ToString(CultureInfo.InvariantCulture) + ".");
-                return result;
+                XDocument sec = LoadXml(kv.Value.Value, kv.Value.Key);
+                if (sec.Root == null) throw new InvalidDataException(kv.Value.Key + " has no root element.");
+                page = LayoutSection(sec.Root, si, page, ctx, result);
+                si++;
             }
+            result.Pages = page;
+            result.FloatingObjectsIgnored = ctx.Floating;
+            result.UnknownFonts = ctx.UnknownFonts.Count;
+            if (result.ComputedParagraphs > 0)
+                result.Warnings.Add("W_LAYOUT_ESTIMATED: " + result.ComputedParagraphs.ToString(CultureInfo.InvariantCulture) +
+                    " paragraph(s) have no stored layout and were measured; page breaks near them are estimates.");
+            if (ctx.Floating > 0)
+                result.Warnings.Add("W_FLOATING_IGNORED: " + ctx.Floating.ToString(CultureInfo.InvariantCulture) +
+                    " floating object(s) (text wrap around, behind or in front of text) were not used in measured paragraphs.");
+            if (ctx.UnknownFonts.Count > 0)
+                result.Warnings.Add("W_FONT_SUBSTITUTED: no width table for: " + string.Join(", ", ctx.UnknownFonts.OrderBy(x => x)) + ".");
+            foreach (var t in result.Tables.Where(t => t.EndPage > t.StartPage))
+                result.Warnings.Add("W_TABLE_SPLIT: table in section " + t.Section.ToString(CultureInfo.InvariantCulture) +
+                    ", paragraph " + t.Paragraph.ToString(CultureInfo.InvariantCulture) + " spans pages " +
+                    t.StartPage.ToString(CultureInfo.InvariantCulture) + "-" + t.EndPage.ToString(CultureInfo.InvariantCulture) + ".");
+            return result;
         }
 
         private static XDocument LoadXml(byte[] bytes, string name)
@@ -227,32 +179,14 @@ namespace HwpAiAssistant.Layout
             catch (System.Xml.XmlException ex) { throw new InvalidDataException(name + " is not valid XML: " + ex.Message, ex); }
         }
 
-        // ---------------- header ----------------
 
-        private static IEnumerable<XElement> Kids(XElement e, string local)
-        {
-            return e.Elements().Where(c => c.Name.LocalName == local);
-        }
+        private static IEnumerable<XElement> Kids(XElement e, string local) => HwpxXmlHelpers.Kids(e, local);
 
-        private static XElement Kid(XElement e, string local)
-        {
-            return e == null ? null : e.Elements().FirstOrDefault(c => c.Name.LocalName == local);
-        }
+        private static XElement Kid(XElement e, string local) => HwpxXmlHelpers.Kid(e, local);
 
-        private static int Int(XElement e, string attr, int def = 0)
-        {
-            if (e == null) return def;
-            var a = e.Attribute(attr);
-            int v;
-            return a != null && int.TryParse(a.Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out v) ? v : def;
-        }
+        private static int Int(XElement e, string attr, int def = 0) => HwpxXmlHelpers.Int(e, attr, def);
 
-        private static string Str(XElement e, string attr, string def = null)
-        {
-            if (e == null) return def;
-            var a = e.Attribute(attr);
-            return a != null ? a.Value : def;
-        }
+        private static string Str(XElement e, string attr, string def = null) => HwpxXmlHelpers.Str(e, attr, def);
 
         private static void ParseHeader(XDocument doc, Ctx ctx)
         {
@@ -307,7 +241,6 @@ namespace HwpAiAssistant.Layout
             }
         }
 
-        // ---------------- measuring ----------------
 
         private static int Advance(Ctx ctx, char ch, CharPrInfo cp)
         {
@@ -366,7 +299,6 @@ namespace HwpAiAssistant.Layout
             return t - (pen % t);
         }
 
-        // ---------------- paragraphs ----------------
 
         private sealed class Block
         {
@@ -648,7 +580,6 @@ namespace HwpAiAssistant.Layout
             return rows;
         }
 
-        // ---------------- pagination ----------------
 
         private static int LayoutSection(XElement root, int si, int pageBefore, Ctx ctx, LayoutResult result)
         {

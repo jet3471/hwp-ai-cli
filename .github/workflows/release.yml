@@ -65,11 +65,13 @@ jobs:
         run: |
           B="$PWD/out/${{ matrix.rid }}/hwp-ai"
           chmod +x "$B"
-          mkdir -p tests/tmp/mac_mcp tests/tmp/mac_home tests/tmp/mac_render tests/tmp/mac_sec
+          mkdir -p tests/tmp/mac_mcp tests/tmp/mac_home tests/tmp/mac_render tests/tmp/mac_sec tests/tmp/mac_pres tests/tmp/mac_reg
           python3 tests/mcp_check.py "$B" "$PWD/tests/tmp/mac_mcp" "$PWD/tests/tmp/mac_mcp"
           python3 tests/setup_check.py "$B" "$PWD/tests/tmp/mac_home" "$PWD/tests/tmp/mac_home" macos
           python3 tests/render_check.py "$B" tests/tmp/mac_render
           python3 tests/security_check.py "$B" tests/tmp/mac_sec
+          python3 tests/preservation_check.py "$B" tests/tmp/mac_pres
+          python3 tests/regression_check.py "$B" tests/tmp/mac_reg
 
       - name: Security test (macOS Intel)
         if: matrix.test == 'smoke-and-security'
@@ -86,7 +88,7 @@ jobs:
           $env:PYTHONUTF8 = "1"
           $env:PYTHONIOENCODING = "utf-8"
           $bin = (Resolve-Path "out/${{ matrix.rid }}/hwp-ai.exe").Path
-          New-Item -ItemType Directory -Force tests/tmp/win_mcp, tests/tmp/win_home, tests/tmp/win_render, tests/tmp/win_sec | Out-Null
+          New-Item -ItemType Directory -Force tests/tmp/win_mcp, tests/tmp/win_home, tests/tmp/win_render, tests/tmp/win_sec, tests/tmp/win_pres, tests/tmp/win_reg | Out-Null
           $mcp = (Resolve-Path tests/tmp/win_mcp).Path
           $home2 = (Resolve-Path tests/tmp/win_home).Path
           python tests/mcp_check.py $bin $mcp $mcp
@@ -96,6 +98,10 @@ jobs:
           python tests/render_check.py $bin tests/tmp/win_render
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/security_check.py $bin tests/tmp/win_sec
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/preservation_check.py $bin tests/tmp/win_pres
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/regression_check.py $bin tests/tmp/win_reg
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke test (arm64 under QEMU)

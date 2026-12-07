@@ -22,6 +22,7 @@ namespace HwpAiAssistant
 
         // Exit code 3: file system and document format errors
         public const string FileNotFound = "E_FILE_NOT_FOUND";
+        public const string FileExists = "E_FILE_EXISTS";
         public const string InvalidDocument = "E_INVALID_DOCUMENT";
         public const string IoError = "E_IO";
 
@@ -41,6 +42,7 @@ namespace HwpAiAssistant
                 case Unsupported:
                     return CliExitCodes.Unsupported;
                 case FileNotFound:
+                case FileExists:
                 case InvalidDocument:
                 case IoError:
                     return CliExitCodes.FileError;
