@@ -41,6 +41,7 @@ hwp-ai help [<command>] [--json]
 | `1` | `E_INVALID_OPTION` | Invalid option value or syntax (unknown template/border type, invalid `#RRGGBB` color, invalid `--from` or `--format`, malformed index selector, mismatched `--widths`/`--heights` count, non-numeric dimension, a number that is not finite or out of range such as `NaN`, `Infinity` or `split-cell --rows 999999`, or an unsupported `export` extension). |
 | `2` | `E_UNSUPPORTED` | Unsupported command (`sign`, `sign-stamp`, `sign-request`, `request-sign`, `ask`) or unsupported format (opening image/PDF files, drawing `.pdf`/`.png` from a file that is not `.hwpx`, `.hwp` or `.hml`, `layout` or `sign-image` on a format they do not read). |
 | `3` | `E_FILE_NOT_FOUND` | Input document file or `--from` values file does not exist. |
+| `3` | `E_FILE_EXISTS` | Output file (or a page file for multi-page PNG export) already exists when `--no-overwrite` is passed or when an MCP tool is called without `overwrite: true`. |
 | `3` | `E_INVALID_DOCUMENT` | Corrupted or invalid `.hwpx` / `.hwp` / `.hml` file, or safety size limit exceeded. |
 | `3` | `E_IO` | File system read/write or permission failure. |
 | `4` | `E_NO_MATCH` | No paragraph matched `--match` in `format`, `--old` text not found in `replace`, or `--match` placeholder not found in `field`. |
@@ -51,7 +52,7 @@ hwp-ai help [<command>] [--json]
 | `4` | `E_PARAGRAPH_INDEX` | Paragraph index (`--index` in `format`, `--paragraph` in `field`) is out of range (`0..paragraphCount-1`). |
 | `4` | `E_CONTENT_LOSS` | The save would drop document content the engine does not model (text boxes, shapes, pictures, equations, unknown elements, or unmodeled HWP 5.0 records). The file is not written. Re-run with `--force` to save anyway. |
 
-The MCP server (`hwp-ai mcp`) adds two error codes that exist only in its tool results (no process exit code): `E_FILE_EXISTS` (a tool would replace an existing file and `overwrite` is not `true`) and `E_PATH_OUTSIDE_ROOT` (a path resolves outside `--root`). See section 2.23b.
+The MCP server (`hwp-ai mcp`) also enforces `E_FILE_EXISTS` (default on file-creating and export tools unless `overwrite` is `true`) and adds `E_PATH_OUTSIDE_ROOT` (a path resolves outside `--root`). See section 2.23b.
 
 ### Error Output Format
 
@@ -84,7 +85,7 @@ Create a new `.hwpx`, `.hwp`, or `.hml` document from initial paragraphs, a pipe
   | `--table "<rows>"` | *(none)* | Initial table rows separated by `\n`, columns separated by `\|`. |
   | `--template <name>` | *(none)* | Built-in template (`official`, `report`, `minutes`, `paper2col`). |
   | Page-setup flags | A4 portrait | `--paper`, `--orientation`, `--preset`, `--top`, `--bottom`, `--left`, `--right`, `--header`, `--footer`, `--gutter`. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `2` (`E_UNSUPPORTED`), `3` (`E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_IO`).
 * **Example**:
   ```bash
   hwp-ai create /tmp/hwp-ai-examples/doc.hwpx --text "Quarterly Status Report\nPrepared by Engineering Team." --table "Item|Q1|Q2\nRevenue|120|150\nCost|80|90"
@@ -129,7 +130,7 @@ Create a document initialized with a built-in layout template.
 ---
 
 ### 2.3 `page-setup`
-Update paper size, orientation, margin preset, and individual margins (in millimeters). Creates the file if it does not already exist.
+Update paper size, orientation, margin preset, and individual margins (in millimeters).
 
 * **Syntax**:
   ```text
@@ -142,7 +143,7 @@ Update paper size, orientation, margin preset, and individual margins (in millim
   | `--orientation <dir>` | `portrait` | `portrait` or `landscape`. |
   | `--preset <name>` | *(keep current)* | Margin preset: `default` (T20/B15/L30/R30/H15/F15), `narrow` (T15/B15/L20/R20/H10/F10), `wide` (T25/B20/L35/R35/H15/F15), `official` (T15/B15/L20/R20/H10/F10), `report` (T20/B15/L25/R25/H12/F12). |
   | `--top`, `--bottom`, `--left`, `--right`, `--header`, `--footer`, `--gutter` | *(keep current)* | Margin sizes in `mm` (`>= 0`). Overrides `--preset`. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`), `3` (`E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai page-setup /tmp/hwp-ai-examples/doc.hwpx --paper A4 --orientation portrait --top 20 --bottom 15 --left 25 --right 25 --header 12 --footer 12
@@ -168,10 +169,10 @@ Configure multi-column page layout (`1` to `4` columns), inter-column gap (`mm`)
 * **Arguments & Defaults**:
   | Option | Default | Description |
   |---|---|---|
-  | `--count <int>` | `2` | Number of columns (clamped to `1..4`). |
+  | `--count <int>` | `2` | Number of columns (`1` to `4`; values outside `1..4` fail with `E_INVALID_OPTION`). |
   | `--gap <mm>` | `8.0` (or current) | Gap between columns in millimeters. |
   | `--line` | `false` | Draw a vertical divider line between columns. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`), `3` (`E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai columns /tmp/hwp-ai-examples/doc.hwpx --count 2 --gap 8 --line
@@ -204,7 +205,7 @@ Configure header text, footer text, alignments, header bottom rule, page number 
   | `--page-number <pos>` | *(keep current)* | `none`, `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, `bottom-right`. |
   | `--num-format <fmt>` | `DIGIT` | `DIGIT`, `CIRCLED_DIGIT`, `ROMAN_CAPITAL`, or `HANGUL_SYLLABLE`. |
   | `--hide-first` / `--show-first` | `false` | Hide or show header, footer, and page number on page 1. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai header-footer /tmp/hwp-ai-examples/doc.hwpx --header "Quarterly Status Report" --footer "Confidential" --page-number bottom-center --num-format DIGIT --header-align right --footer-align center --header-line "SOLID:0.4:#1F3864" --hide-first
@@ -331,7 +332,7 @@ Find and replace text across all paragraphs and table cells.
   |---|---|---|
   | `--old "<search>"` | *(required, non-empty)* | Substring to find. |
   | `--new "<replacement>"` | `""` | Replacement string (empty string deletes matches). |
-  | `--nth N` | *(all)* | Replace only the Nth occurrence (1-based, in document order: body paragraphs and table cells as they appear). `.hwpx` only. Use it for forms that repeat the same line, such as three identical signer lines. A match that is split across differently formatted runs is not counted. |
+  | `--nth N` | *(all)* | Replace only the Nth occurrence (1-based, in document order: body paragraphs and table cells as they appear). `.hwpx` only. Matches across adjacent runs within the same paragraph (never bridging across line breaks or tabs). Use it for forms that repeat the same line, such as three identical signer lines. |
 * **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION` for a bad `--nth`), `2` (`E_UNSUPPORTED`: `--nth` on a non-`.hwpx` file), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`), `4` (`E_NO_MATCH`, also when `--nth` is larger than the number of occurrences).
 * **Example**:
   ```bash
@@ -378,7 +379,7 @@ Place a signature or seal picture over the Nth occurrence of a text, as a floati
 ---
 
 ### 2.10 `footnote`
-Append a footnote or endnote to the document. Creates the document if it does not exist.
+Append a footnote or endnote to the document.
 
 * **Syntax**:
   ```text
@@ -389,7 +390,7 @@ Append a footnote or endnote to the document. Creates the document if it does no
   |---|---|---|
   | `--text "<note>"` | `""` | Footnote or endnote text. |
   | `--type <type>` | `FOOTNOTE` | `FOOTNOTE` or `ENDNOTE`. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai footnote /tmp/hwp-ai-examples/doc.hwpx --text "All figures are in thousands of USD." --type FOOTNOTE
@@ -406,7 +407,7 @@ Append a footnote or endnote to the document. Creates the document if it does no
 ---
 
 ### 2.11 `set-table`
-Populate an existing table having empty cells or append a new table (`--new`) from pipe-separated rows. Creates the document if it does not exist.
+Populate an existing table having empty cells or append a new table (`--new`) from pipe-separated rows.
 
 * **Syntax**:
   ```text
@@ -417,7 +418,7 @@ Populate an existing table having empty cells or append a new table (`--new`) fr
   |---|---|---|
   | `--rows "<spec>"` | *(required)* | Rows separated by `\n`, cells separated by `\|`. Markdown separator rows (`\|---\|---\|`) are ignored automatically. |
   | `--new` | `false` | Always append a new table block instead of filling an existing table with empty cells. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`), `3` (`E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai set-table /tmp/hwp-ai-examples/doc.hwpx --new --rows "Region|Target|Actual\nNorth|50|55\nSouth|70|95"
@@ -652,16 +653,17 @@ Populate click-here fields by name from `--set "name=value"` arguments and/or a 
 
 * **Syntax**:
   ```text
-  hwp-ai fill <file> --set "<name>=<value>" [--set ...] [--from <values.txt>] [--out <out.hwpx>] [--allow-missing] [--json]
+  hwp-ai fill <file> --set "<name>=<value>" [--set ...] [--from <values.txt>] [--encoding <name>] [--out <out.hwpx>] [--allow-missing] [--json]
   ```
 * **Arguments & Defaults**:
   | Option | Default | Description |
   |---|---|---|
   | `--set "<name>=<value>"` | *(at least one `--set` or `--from`)* | Field assignment (repeatable). `\n` inserts a line break inside table cells. |
-  | `--from <values.txt>` | *(none)* | UTF-8 text file with `name=value` lines (`#` comments and blank lines ignored). |
-  | `--out <path>` | `<file>` (in-place) | Destination file path. |
+  | `--from <values.txt>` | *(none)* | Text file with `name=value` lines (`#` comments and blank lines ignored). BOMs (UTF-8, UTF-16, UTF-32) are detected automatically; otherwise strict UTF-8 is used unless `--encoding` is given. |
+  | `--encoding <name>` | *(BOM or strict UTF-8)* | Explicit text encoding for `--from` (for example `utf-8`, `utf-16le`, `cp949`, `euc-kr`). |
+  | `--out <path>` | `<file>` (in-place) | Destination file path (must end in `.hwpx`, `.hwp`, or `.hml`). |
   | `--allow-missing` | `false` | Succeed even if some specified field names do not exist in the document. |
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`), `4` (`E_FIELD_NOT_FOUND`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`), `4` (`E_FIELD_NOT_FOUND`).
 * **Example**:
   ```bash
   hwp-ai fill /tmp/hwp-ai-examples/form.hwpx --set "applicant=Jane Doe" --set "department=Platform Engineering" --out /tmp/hwp-ai-examples/form-filled.hwpx
@@ -791,7 +793,7 @@ Convert a document between `.hwpx`, `.hwp`, and `.hml` formats, or draw its page
 
 * **Syntax**:
   ```text
-  hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi 150] [--json]
+  hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi 150] [--no-overwrite] [--json]
   ```
 * **Arguments & Defaults**:
   | Option | Default | Description |
@@ -800,6 +802,7 @@ Convert a document between `.hwpx`, `.hwp`, and `.hml` formats, or draw its page
   | `--out <outFile>` | *(required)* | Output path ending in `.hwpx`, `.hwp`, `.hml`, `.pdf` or `.png`. Any other extension (for example `.txt`) fails with `E_INVALID_OPTION`. |
   | `--page <N>` | all pages | `.pdf`/`.png` only: draw just page `N` (1-based). |
   | `--dpi <N>` | `150` | `.png` only: resolution, `36` to `600`. |
+  | `--no-overwrite` | `false` | Fail with `E_FILE_EXISTS` (exit code `3`) before writing if `--out` — or any page file that multi-page `.png` export would write — already exists. |
 * **Drawing (`.pdf`, `.png`)**:
   * Pages follow the same layout as `layout`: the line layout the word processor stored in each paragraph is used where present; other paragraphs are measured, so their line and page breaks are estimates (`W_LAYOUT_ESTIMATED` from `layout`).
   * Text, tables (borders, fills, merged cells, rows split across pages, repeated header rows), pictures (PNG, JPEG, BMP, GIF), text boxes, shapes (rectangles, ellipses, lines with arrow heads, polygons, arcs, curves and groups, with solid or gradient fills), footnotes, headers and footers, page numbers, automatic numbering and bullets are drawn. Footnotes sit at the bottom of the page under a separator line; paragraphs that `hwp-ai` measures leave room for them, and `layout` counts pages the same way. Equations, charts, OLE objects, text art and endnotes are not drawn and are reported as warnings on `stderr`.
@@ -807,7 +810,7 @@ Convert a document between `.hwpx`, `.hwp`, and `.hml` formats, or draw its page
   * `.pdf`: one file with every page; text can be selected and copied; only the glyphs used are embedded.
   * `.png`: one file per page, named `<name>-1.png`, `<name>-2.png`, ... (zero-padded to the page count); with `--page`, or for a one-page document, exactly `--out`.
   * `.hwp` and `.hml` input is drawn from a converted copy (`W_RENDER_CONVERTED`); convert to `.hwpx` first for the closest result.
-* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`, including an unsupported output extension, `--page` past the last page and `--dpi` outside 36 to 600), `2` (`E_UNSUPPORTED` when drawing `.pdf`/`.png` from an input that is not `.hwpx`, `.hwp` or `.hml`), `3` (`E_FILE_NOT_FOUND`, `E_INVALID_DOCUMENT`, `E_IO`).
+* **Exit Codes / Error Codes**: `0`, `1` (`E_USAGE`, `E_INVALID_OPTION`, including an unsupported output extension, `--page` past the last page and `--dpi` outside 36 to 600), `2` (`E_UNSUPPORTED` when drawing `.pdf`/`.png` from an input that is not `.hwpx`, `.hwp` or `.hml`), `3` (`E_FILE_NOT_FOUND`, `E_FILE_EXISTS`, `E_INVALID_DOCUMENT`, `E_IO`).
 * **Example**:
   ```bash
   hwp-ai export /tmp/hwp-ai-examples/form-filled.hwpx --out /tmp/hwp-ai-examples/form-filled.hwp
@@ -887,13 +890,13 @@ Run a Model Context Protocol server on stdio for MCP clients that have no shell 
   | `hwp_fill` | `fill` (`values` is an object of field name to value; `out`, `allow_missing`, `force`; `overwrite`: replace an existing `out` file, default `false`) | Yes |
   | `hwp_layout` | `layout` (`detail`) | No |
   | `hwp_stats` | `stats` | No |
-  | `hwp_export` | `export` (`page` and `dpi` for `.pdf`/`.png`; `force`) | Yes |
-  | `hwp_command` | `template`, `page-setup`, `columns`, `header-footer`, `page-border`, `format`, `set-table`, `merge-cells`, `split-cell`, `style-table`, `table-layout`, `cell`, `field`, `footnote` (14 commands; options passed as an `args` string array; a whole command line in `command`, such as `format doc.hwpx --bold`, is also split into command, file and options; `overwrite` applies to `template` only; `force`) | Yes |
+  | `hwp_export` | `export` (`page` and `dpi` for `.pdf`/`.png`; `overwrite`: replace existing output file(s) including multi-page PNG page files, default `false`; `force`) | Yes |
+  | `hwp_command` | `template`, `page-setup`, `columns`, `header-footer`, `page-border`, `format`, `set-table`, `merge-cells`, `split-cell`, `style-table`, `table-layout`, `cell`, `field`, `footnote` (14 commands; options passed as an `args` string array; a whole command line in `command`, such as `format doc.hwpx --bold`, is also split into command, file and options; `overwrite` applies to `template` and `--out` paths; `force`) | Yes |
   | `hwp_help` | `help` | No |
 * **Files and extensions**:
   * `file` must end in `.hwpx`, `.hwp` or `.hml` in every tool; `hwp_export` `out` may also end in `.pdf` or `.png`; `hwp_fill` `out` must end in `.hwpx`, `.hwp` or `.hml`. A link is followed first: the name and the file it points to must both end in an allowed extension. Anything else fails with `E_INVALID_OPTION` (so `hwp_create` cannot write `.txt`, `.sh`, `.exe` or `.docx` names).
   * Windows: names with a `:` after the drive (alternate data streams) and reserved device names (`CON`, `NUL`, `COM1`, ...) fail with `E_INVALID_OPTION`.
-  * `hwp_create`, `hwp_fill` (when `out` is a different file than `file`) and `hwp_command` `template` do not replace an existing file: they fail with `E_FILE_EXISTS` unless `overwrite` is `true`. Ask the user before setting `overwrite`.
+  * `hwp_create`, `hwp_fill` (when `out` is a different file than `file`), `hwp_export` (including every page file that a multi-page `.png` export will write), and `hwp_command` (`template` or `--out` to a different file) do not replace an existing file: they fail with `E_FILE_EXISTS` unless `overwrite` is `true`. Ask the user before setting `overwrite`.
 * **`hwp_command` limits**:
   * Allowed commands are exactly the 14 listed above. `sign-image` is not offered, because it reads a picture from any path; use the CLI for it. Commands that have their own tool (`read`, `export`, `insert-text`, ...), `mcp`, `setup` and the unsupported commands fail with `E_USAGE`.
   * Refused in `args` (the match ignores case and also covers the `--name=value` form): `--image` (`E_USAGE`), `--force` (`E_USAGE`, use the `force` parameter), `--help`, `-h` and `/?` (`E_USAGE`, use `hwp_help`). `--json` is dropped because the server always adds it.

@@ -179,7 +179,6 @@ namespace HwpAiAssistant.Layout
             catch (System.Xml.XmlException ex) { throw new InvalidDataException(name + " is not valid XML: " + ex.Message, ex); }
         }
 
-        // ---------------- header ----------------
 
         private static IEnumerable<XElement> Kids(XElement e, string local) => HwpxXmlHelpers.Kids(e, local);
 
@@ -242,7 +241,6 @@ namespace HwpAiAssistant.Layout
             }
         }
 
-        // ---------------- measuring ----------------
 
         private static int Advance(Ctx ctx, char ch, CharPrInfo cp)
         {
@@ -301,7 +299,6 @@ namespace HwpAiAssistant.Layout
             return t - (pen % t);
         }
 
-        // ---------------- paragraphs ----------------
 
         private sealed class Block
         {
@@ -583,7 +580,6 @@ namespace HwpAiAssistant.Layout
             return rows;
         }
 
-        // ---------------- pagination ----------------
 
         private static int LayoutSection(XElement root, int si, int pageBefore, Ctx ctx, LayoutResult result)
         {

@@ -94,16 +94,20 @@ fail_target() {
 # Normalize OS-specific absolute paths and CR characters in JSON or text output for cross-OS comparison.
 normalize_output() {
   python3 -c '
-import sys, re
+import os, sys, re
+work_rel = sys.argv[1]
+root_dir = sys.argv[2]
+root_name = re.escape(os.path.basename(root_dir.rstrip("/\\")))
 text = sys.stdin.read().replace("\r\n", "\n").replace("\r", "\n")
-text = re.sub(r"[A-Za-z]:(?:\\\\|\\)[^\"\n]*?hwp-ai-linux(?:\\\\|\\)", "<ROOT>/", text)
-text = re.sub(r"/mnt/[a-z]/[^\"\n]*?hwp-ai-linux/", "<ROOT>/", text)
-text = re.sub(r"/tmp/hwp-ai-test-[0-9]+/work/", "<ROOT>/" + sys.argv[1] + "/", text)
+text = re.sub(r"[A-Za-z]:(?:\\\\|\\)[^\"\n]*?" + root_name + r"(?:\\\\|\\)", "<ROOT>/", text)
+text = re.sub(r"/mnt/[a-z]/[^\"\n]*?" + root_name + r"/", "<ROOT>/", text)
+text = text.replace(root_dir.rstrip("/") + "/", "<ROOT>/")
+text = re.sub(r"/tmp/hwp-ai-test-[0-9]+/work/", "<ROOT>/" + work_rel + "/", text)
 def fix_root_path(m):
     return m.group(0).replace("\\\\", "/").replace("\\", "/")
 text = re.sub(r"<ROOT>/[^\"\s}]*", fix_root_path, text)
 sys.stdout.write(text)
-' "$WORK_REL"
+' "$WORK_REL" "$ROOT_DIR"
 }
 
 run_org_report_fast() {
@@ -670,8 +674,26 @@ fi
 
 echo ""
 echo "============================================================"
-echo "4b. Real-world corpus: editing must not drop document elements"
+echo "4b. Public forms & real-world corpus: editing must not drop document elements or styles"
 echo "============================================================"
+
+run_public_preservation_for() {
+  local target="$1"
+  local bin="$2"
+  local out="$WORK_DIR/preservation_$target"
+  rm -rf "$out"
+  mkdir -p "$out"
+  if pres_report="$(python3 "$ROOT_DIR/tests/preservation_check.py" "$bin" "$out" 2>&1)"; then
+    pass_target "$target" "public form preservation: styles, header definitions, linesegarray, BinData, shapes/pictures/equations/bookmarks kept; .hwp/.hml E_CONTENT_LOSS enforced"
+  else
+    fail_target "$target" "public form preservation check failed: $pres_report"
+  fi
+}
+
+run_public_preservation_for "linux-x64" "$L"
+if [ "$HAVE_WIN_X64" -eq 1 ]; then
+  run_public_preservation_for "win-x64" "$W"
+fi
 
 # Output files stay in tests/tmp/corpus-out/<target>/ for a manual check in the desktop word processor.
 run_corpus_for() {
@@ -877,6 +899,29 @@ fi
 
 echo ""
 echo "============================================================"
+echo "4g. Review & hardening regression checks (.bak preservation, export --no-overwrite, HML order, CLI/core)"
+echo "============================================================"
+
+run_regression_for() {
+  local target="$1"
+  local bin="$2"
+  local out="$WORK_DIR/regression_$target"
+  rm -rf "$out"
+  mkdir -p "$out"
+  if reg_report="$(python3 "$ROOT_DIR/tests/regression_check.py" "$bin" "$out" 2>&1)"; then
+    pass_target "$target" "regression: .bak preservation, export --no-overwrite (incl. multi-page PNG), HML doc-order round-trip, HWP 5.0 tabs/validation, multi-para cell replace, split-run replace/sign-image, strict option validation"
+  else
+    fail_target "$target" "regression checks failed: $reg_report"
+  fi
+}
+
+run_regression_for "linux-x64" "$L"
+if [ "$HAVE_WIN_X64" -eq 1 ]; then
+  run_regression_for "win-x64" "$W"
+fi
+
+echo ""
+echo "============================================================"
 echo "5. Hangul / English-only verification"
 echo "============================================================"
 
@@ -888,37 +933,41 @@ bin_path = sys.argv[2]
 hangul_re = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uA960-\uA97F\uAC00-\uD7A3\uD7B0-\uD7FF]")
 errors = []
 
-# 1. LLM documentation files and the security and setup check scripts must contain zero Hangul characters anywhere.
-for rel in ["AGENTS.md", "docs/cli-reference.md", "tests/security_check.py", "tests/setup_check.py"]:
+# 1. LLM documentation files and the security, setup, preservation, and regression check scripts must contain zero Hangul characters anywhere.
+for rel in ["AGENTS.md", "docs/cli-reference.md", "tests/security_check.py", "tests/setup_check.py", "tests/preservation_check.py", "tests/regression_check.py"]:
     p = os.path.join(root, rel)
     with open(p, "r", encoding="utf-8") as f:
         for idx, line in enumerate(f, 1):
             if hangul_re.search(line):
                 errors.append(f"{rel}:{idx}: Hangul found in an English-only file: {line.strip()}")
 
-# 2. All files in src/HwpAi.Cli/ must contain zero Hangul characters anywhere.
+# 2. All C# files in src/HwpAi.Cli/ (including subdirectories) must contain zero Hangul characters anywhere.
 cli_dir = os.path.join(root, "src", "HwpAi.Cli")
-for fn in sorted(os.listdir(cli_dir)):
-    if not fn.endswith(".cs"):
-        continue
-    p = os.path.join(cli_dir, fn)
-    with open(p, "r", encoding="utf-8") as f:
-        for idx, line in enumerate(f, 1):
-            if hangul_re.search(line):
-                errors.append(f"src/HwpAi.Cli/{fn}:{idx}: Hangul found in CLI source: {line.strip()}")
+for dirpath, _, filenames in os.walk(cli_dir):
+    for fn in sorted(filenames):
+        if not fn.endswith(".cs"):
+            continue
+        p = os.path.join(dirpath, fn)
+        rel_p = os.path.relpath(p, root)
+        with open(p, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f, 1):
+                if hangul_re.search(line):
+                    errors.append(f"{rel_p}:{idx}: Hangul found in CLI source: {line.strip()}")
 
-# 3. C# comments in src/HwpAi.Core/*.cs must contain zero Hangul characters.
+# 3. C# comments in src/HwpAi.Core/ (including subdirectories) must contain zero Hangul characters.
 core_dir = os.path.join(root, "src", "HwpAi.Core")
-for fn in sorted(os.listdir(core_dir)):
-    if not fn.endswith(".cs"):
-        continue
-    p = os.path.join(core_dir, fn)
-    with open(p, "r", encoding="utf-8") as f:
-        for idx, line in enumerate(f, 1):
-            no_str = re.sub(r'@"[^"]*"|"(?:\\.|[^"\\])*"', '""', line)
-            m = re.search(r"//.*", no_str)
-            if m and hangul_re.search(m.group(0)):
-                errors.append(f"src/HwpAi.Core/{fn}:{idx}: Hangul found in C# comment: {line.strip()}")
+for dirpath, _, filenames in os.walk(core_dir):
+    for fn in sorted(filenames):
+        if not fn.endswith(".cs"):
+            continue
+        p = os.path.join(dirpath, fn)
+        rel_p = os.path.relpath(p, root)
+        with open(p, "r", encoding="utf-8") as f:
+            for idx, line in enumerate(f, 1):
+                no_str = re.sub(r'@"[^"]*"|"(?:\\.|[^"\\])*"', '""', line)
+                m = re.search(r"//.*", no_str)
+                if m and hangul_re.search(m.group(0)):
+                    errors.append(f"{rel_p}:{idx}: Hangul found in C# comment: {line.strip()}")
 
 # 4. Shell and Python script comments/docstrings (including inline comments) must contain zero Hangul characters.
 import io, tokenize

@@ -1,0 +1,16 @@
+{
+  "official-application-form.hwpx": {
+    "match": "기준안내",
+    "merge": [
+      "0",
+      "1"
+    ]
+  },
+  "multi-section-report.hwpx": {
+    "match": "요약 문단",
+    "merge": [
+      "0",
+      "1"
+    ]
+  }
+}

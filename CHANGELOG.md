@@ -2,6 +2,31 @@
 
 All notable changes to `hwp-ai` are listed here. Dates are in KST.
 
+## [Unreleased]
+
+### Fixed
+- **Backup preservation & atomic commits (P1)**: Saving `.hwpx`, `.hwp`, `.hml`, `.pdf`, or `.png` files no longer touches or deletes an existing `<file>.bak` file. All save and render paths write to a unique sibling temp file and replace the target atomically via `AtomicFileCommit` (`File.Replace(..., null, true)` on Windows, `File.Move(..., overwrite: true)` on POSIX).
+- **MCP `hwp_export` overwrite protection (P1)**: `hwp_export` now defaults to `overwrite: false` (failing with `E_FILE_EXISTS` if the output file exists, consistent with `hwp_create` and `hwp_fill`). For multi-page `.png` exports, `--no-overwrite` validates every actual page file (`<name>-1.png`, ...) before rendering or writing page 1 so no partial files are created. `hwp_command --out` likewise refuses overwriting a different existing file unless `overwrite: true`.
+- **HML document-order parsing (P2)**: `LoadHmlString` and `HmlTableParser` now traverse HWPML XML in document order with nested-table depth handling instead of collecting all tables before paragraphs, preserving `[paragraph, table, paragraph]` ordering across edits and round-trips.
+- **Core & CLI hardening**:
+  - HWPX section parsing uses `XDocument` directly and verifies model-to-XML block binding before lossless save.
+  - HWP 5.0 writes proper 16-byte inline TAB controls and preserves text after tabs; malformed/truncated HWP 5.0 records and non-HWP OLE containers fail with `E_INVALID_DOCUMENT`, and `PrvText`-only fallback loads cannot be saved over the original file.
+  - `.hwpx`/`.hwp`/`.hml` extension whitelist is enforced in `SaveToFile` and CLI in-place commands (`E_INVALID_OPTION`).
+  - Lossless multi-paragraph table cell `replace` preserves blank lines, whitespace changes, and `CLICK_HERE` fields while stripping invalid XML characters on every replace path and returning exact replacement counts.
+  - `page-setup`, `columns`, `header-footer`, `footnote`, and `set-table` now require an existing file (`E_FILE_NOT_FOUND`) instead of creating blank files.
+  - Text file loading honors UTF-8/UTF-16/UTF-32 BOMs and XML `encoding="..."` declarations with strict UTF-8 fallback; `fill --from` supports explicit `--encoding` with `E_INVALID_OPTION` validation.
+  - Strict validation added for `#RRGGBB` hex colors (rejecting trailing newlines), alignments, `--page-number`, `--num-format`, `columns --count` (`1..4`), and `--orientation`.
+  - Targeted `replace --nth` and `sign-image` match across adjacent `<hp:run>` nodes within a paragraph without bridging across `<hp:lineBreak/>` or `<hp:tab/>`.
+  - MCP child timeouts confirm process termination and cancel/drain stream readers; Windows `setup --root` trims trailing separators from non-root paths while `CmdArg` rejects unsafe trailing backslashes.
+
+### Added
+- **Public preservation test suite**: Added zero-PII realistic public Korean HWPX form/report fixtures (`tests/fixtures/public-forms/`) and `tests/preservation_check.py`, verifying before/after style, `header.xml` append-only integrity, stored `linesegarray`, `BinData`, and unmodeled object preservation (`hp:rect`, `hp:drawText`, `hp:pic`, `hp:equation`, `hp:line`, `hp:ellipse`, `hp:container`, `hp:bookmark`) plus `.hwp`/`.hml` `E_CONTENT_LOSS` enforcement in public CI without requiring private `tests/corpus`.
+- **Regression test suite & PR CI**: Added `tests/regression_check.py` (`.bak` preservation, `export --no-overwrite` including multi-page PNG, HML round-trip order, and core/CLI edge cases) and `.github/workflows/ci.yml` running Linux, Windows, and macOS checks on every PR.
+- **CLI `export --no-overwrite`**: Refuses overwriting existing export targets (and all actual page files for multi-page PNG) with `E_FILE_EXISTS` (exit code `3`).
+
+### Changed
+- **Modular architecture refactoring**: Split the monolithic `HwpStandalone.cs`, `HwpStandaloneLossless.cs`, `HwpxRenderer.cs`, `HwpStandaloneProgram.cs`, `HwpMcpServer.cs`, and `HwpSetup.cs` into cohesive `Internal/`, `Document/`, `Lossless/`, `Targeted/`, `Render/`, `Commands/`, `Mcp/`, and `Setup/` modules while unifying ZIP/OLE/XML/JSON/atomic-commit primitives with zero public API changes.
+
 ## [0.4.0] - 2026-11-22
 
 ### Fixed
