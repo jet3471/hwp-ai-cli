@@ -16,17 +16,25 @@ namespace HwpAiAssistant
     /// </summary>
     public partial class StandaloneHwpDocument
     {
+        private sealed class TextNodeSpan
+        {
+            public XText Node;
+            public int Start;
+            public int Length;
+        }
+
         private sealed class TextHit
         {
             public XElement Paragraph;
-            public XText Node;
-            public int Offset;        // index of the match inside Node.Value
+            public XText Node;        // non-null when the match sits inside one XText node
+            public int Offset;        // index of the match inside Node.Value (when Node != null)
             public int ParaOffset;    // index of the match inside the paragraph's plain text
             public string ParaText;   // the paragraph's plain text (direct runs only)
+            public List<TextNodeSpan> Spans;
         }
 
-        /// <summary>All occurrences of <paramref name="search"/> in document order (body and table cells).
-        /// A match must sit inside one text node; matches split across runs are not reported.</summary>
+        /// <summary>All occurrences of <paramref name="search"/> in document order (body and table cells),
+        /// including matches split across adjacent runs within the same paragraph.</summary>
         private List<TextHit> FindTextHits(string search)
         {
             var hits = new List<TextHit>();
@@ -36,25 +44,48 @@ namespace HwpAiAssistant
                 foreach (var p in secDoc.Descendants(HpNs + "p"))
                 {
                     var sb = new StringBuilder();
-                    var nodeStarts = new List<KeyValuePair<XText, int>>();
+                    var spans = new List<TextNodeSpan>();
                     foreach (var t in p.Elements(HpNs + "run").Elements(HpNs + "t"))
                     {
-                        foreach (var xt in t.Nodes().OfType<XText>())
+                        foreach (var node in t.Nodes())
                         {
-                            nodeStarts.Add(new KeyValuePair<XText, int>(xt, sb.Length));
-                            sb.Append(xt.Value);
+                            if (node is XText xt)
+                            {
+                                spans.Add(new TextNodeSpan { Node = xt, Start = sb.Length, Length = xt.Value.Length });
+                                sb.Append(xt.Value);
+                            }
+                            else if (node is XElement el)
+                            {
+                                if (el.Name.LocalName == "lineBreak") sb.Append('\n');
+                                else if (el.Name.LocalName == "tab") sb.Append('\t');
+                            }
                         }
                     }
                     string paraText = sb.ToString();
-                    foreach (var kv in nodeStarts)
+                    int idx = 0;
+                    while ((idx = paraText.IndexOf(search, idx, StringComparison.Ordinal)) >= 0)
                     {
-                        string v = kv.Key.Value;
-                        int idx = 0;
-                        while ((idx = v.IndexOf(search, idx, StringComparison.Ordinal)) >= 0)
+                        XText singleNode = null;
+                        int singleOffset = -1;
+                        foreach (var sp in spans)
                         {
-                            hits.Add(new TextHit { Paragraph = p, Node = kv.Key, Offset = idx, ParaOffset = kv.Value + idx, ParaText = paraText });
-                            idx += search.Length;
+                            if (idx >= sp.Start && idx + search.Length <= sp.Start + sp.Length)
+                            {
+                                singleNode = sp.Node;
+                                singleOffset = idx - sp.Start;
+                                break;
+                            }
                         }
+                        hits.Add(new TextHit
+                        {
+                            Paragraph = p,
+                            Node = singleNode,
+                            Offset = singleOffset,
+                            ParaOffset = idx,
+                            ParaText = paraText,
+                            Spans = spans
+                        });
+                        idx += search.Length;
                     }
                 }
             }
@@ -76,7 +107,9 @@ namespace HwpAiAssistant
                 errorMsg = "--nth needs an .hwpx document.";
                 return false;
             }
-            var hits = FindTextHits(oldText);
+            string normOld = NormalizeSearchText(oldText);
+            string normNew = NormalizeSearchText(newText ?? "");
+            var hits = FindTextHits(normOld);
             if (hits.Count == 0)
             {
                 errorMsg = "Target text was not found in the document.";
@@ -89,8 +122,35 @@ namespace HwpAiAssistant
                 return false;
             }
             var hit = hits[nth - 1];
-            string v = hit.Node.Value;
-            hit.Node.Value = v.Substring(0, hit.Offset) + (newText ?? "") + v.Substring(hit.Offset + oldText.Length);
+            string rep = HwpSecurity.StripInvalidXmlChars(normNew);
+            if (hit.Node != null)
+            {
+                string v = hit.Node.Value;
+                hit.Node.Value = v.Substring(0, hit.Offset) + rep + v.Substring(hit.Offset + normOld.Length);
+            }
+            else
+            {
+                int matchStart = hit.ParaOffset;
+                int matchEnd = hit.ParaOffset + normOld.Length;
+                bool inserted = false;
+                foreach (var sp in hit.Spans)
+                {
+                    int spEnd = sp.Start + sp.Length;
+                    if (spEnd <= matchStart || sp.Start >= matchEnd) continue;
+                    string v = sp.Node.Value;
+                    string prefix = matchStart > sp.Start ? v.Substring(0, matchStart - sp.Start) : "";
+                    string suffix = matchEnd < spEnd ? v.Substring(matchEnd - sp.Start) : "";
+                    if (!inserted)
+                    {
+                        sp.Node.Value = prefix + rep + suffix;
+                        inserted = true;
+                    }
+                    else
+                    {
+                        sp.Node.Value = suffix;
+                    }
+                }
+            }
             hit.Paragraph.Element(HpNs + "linesegarray")?.Remove();
             SyncModelTextFromXml();
             NotifyChanged();
@@ -197,14 +257,28 @@ namespace HwpAiAssistant
                 CharShapeMetrics cm = GetCharShapeMetrics(cpr);
                 foreach (var t in run.Elements(HpNs + "t"))
                 {
-                    foreach (var xt in t.Nodes().OfType<XText>())
+                    foreach (var node in t.Nodes())
                     {
-                        foreach (char ch in xt.Value)
+                        if (node is XText xt)
                         {
-                            int w = cm.Width(ch);
-                            if (pos < hit.ParaOffset) prefixW += w;
-                            else if (pos < hit.ParaOffset + match.Length) { matchW += w; lineHeight = Math.Max(lineHeight, cm.Height); }
-                            totalW += w;
+                            foreach (char ch in xt.Value)
+                            {
+                                int w = cm.Width(ch);
+                                if (pos < hit.ParaOffset) prefixW += w;
+                                else if (pos < hit.ParaOffset + match.Length) { matchW += w; lineHeight = Math.Max(lineHeight, cm.Height); }
+                                totalW += w;
+                                pos++;
+                            }
+                        }
+                        else if (node is XElement el && (el.Name.LocalName == "lineBreak" || el.Name.LocalName == "tab"))
+                        {
+                            if (el.Name.LocalName == "tab")
+                            {
+                                int w = cm.Width('\t');
+                                if (pos < hit.ParaOffset) prefixW += w;
+                                else if (pos < hit.ParaOffset + match.Length) matchW += w;
+                                totalW += w;
+                            }
                             pos++;
                         }
                     }
@@ -239,7 +313,8 @@ namespace HwpAiAssistant
             _preservedHwpxEntries[href] = img;
             AddManifestItem(itemId, href, mediaType);
 
-            var run0 = hit.Node.Parent?.Parent;   // hp:t -> hp:run
+            XText anchorNode = hit.Node ?? hit.Spans?.FirstOrDefault(sp => sp.Start + sp.Length > hit.ParaOffset)?.Node;
+            var run0 = anchorNode?.Parent?.Parent ?? p.Elements(HpNs + "run").FirstOrDefault();   // hp:t -> hp:run
             if (run0 == null || run0.Name != HpNs + "run")
             {
                 errorMsg = "Could not find the run that holds the matched text.";

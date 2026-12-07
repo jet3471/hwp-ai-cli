@@ -28,6 +28,53 @@ namespace HwpAiAssistant
             "official", "report", "minutes", "paper2col"
         };
 
+        private static readonly HashSet<string> WriteInPlaceCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "create", "template", "page-setup", "columns", "header-footer", "page-border",
+            "format", "insert-text", "replace", "sign-image", "footnote",
+            "set-table", "style-table", "table-layout", "cell", "merge-cells", "split-cell", "field"
+        };
+
+        private static readonly HashSet<string> ValidParaAligns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "LEFT", "CENTER", "RIGHT", "JUSTIFY"
+        };
+
+        private static readonly HashSet<string> ValidHorzAligns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "LEFT", "CENTER", "RIGHT"
+        };
+
+        private static readonly HashSet<string> ValidVertAligns = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "TOP", "CENTER", "BOTTOM"
+        };
+
+        private static readonly HashSet<string> ValidPageNumberFormats = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "DIGIT", "CIRCLED_DIGIT", "ROMAN_CAPITAL", "ROMAN_SMALL",
+            "LATIN_CAPITAL", "LATIN_SMALL", "CIRCLED_LATIN_CAPITAL", "CIRCLED_LATIN_SMALL",
+            "HANGUL_SYLLABLE", "CIRCLED_HANGUL_SYLLABLE", "HANGUL_JAMO", "CIRCLED_HANGUL_JAMO",
+            "HANGUL_PHONETIC", "IDEOGRAPH", "CIRCLED_IDEOGRAPH"
+        };
+
+        private static bool IsValidHexColor(string s)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length != 7 || s[0] != '#') return false;
+            for (int i = 1; i < 7; i++)
+            {
+                char c = s[i];
+                bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!isHex) return false;
+            }
+            return true;
+        }
+
+        private static bool IsValidHexColorOrNone(string s)
+        {
+            return !string.IsNullOrEmpty(s) && (s.Equals("none", StringComparison.OrdinalIgnoreCase) || IsValidHexColor(s));
+        }
+
         private static void ConfigureConsoleUtf8Safe()
         {
             try { Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); } catch { }
@@ -88,7 +135,7 @@ namespace HwpAiAssistant
             "--r1", "--c1", "--r2", "--c2", "--row", "--col", "--rows", "--cols",
             "--format", "--after", "--old", "--new", "--nth", "--image",
             "--name", "--value", "--direction", "--help-text", "--paragraph",
-            "--set", "--out", "--valign",
+            "--set", "--out", "--valign", "--encoding",
             "--border", "--outline", "--border-left", "--border-right", "--border-top", "--border-bottom",
             "--widths", "--heights", "--page", "--dpi",
             "--recipient", "--prompt", "--agent"
@@ -203,6 +250,12 @@ namespace HwpAiAssistant
             {
                 return Fail(jsonMode, CliErrorCodes.Usage, "File path must immediately follow the command. Example: hwp-ai " + cmd + " <file> [options]");
             }
+            if (args.Length >= 2 && WriteInPlaceCommands.Contains(cmd) && !StandaloneHwpDocument.IsSupportedDocumentExtension(args[1]))
+            {
+                string badExt = Path.GetExtension(args[1]) ?? "";
+                return Fail(jsonMode, CliErrorCodes.InvalidOption,
+                    "Unsupported document extension '" + badExt + "'. Supported formats: .hwpx, .hwp, .hml.");
+            }
 
             try
             {
@@ -288,7 +341,7 @@ namespace HwpAiAssistant
                         return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai page-setup <file> [options]");
                     string file = args[1];
                     var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
-                    if (File.Exists(file)) doc.LoadFromFile(file);
+                    doc.LoadFromFile(file);
                     ApplyCliPageSetupOptions(doc, args);
                     doc.XmlApplyPageSetup();
                     doc.SaveToFile(file);
@@ -322,11 +375,13 @@ namespace HwpAiAssistant
                     if (args.Length < 2)
                         return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai columns <file> --count <1..4> [--gap <mm>] [--line]");
                     string file = args[1];
-                    var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
-                    if (File.Exists(file)) doc.LoadFromFile(file);
                     int cnt = ParseIntOpt(args, "--count", 2);
+                    if (cnt < 1 || cnt > 4)
+                        return Fail(jsonMode, CliErrorCodes.InvalidOption, "--count must be an integer from 1 to 4.");
+                    var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
+                    doc.LoadFromFile(file);
                     double gap = ParseDoubleOpt(args, "--gap", doc.PageSetup.ColumnGapMm, 0, MaxGapMm);
-                    doc.PageSetup.ColumnCount = Math.Max(1, Math.Min(4, cnt));
+                    doc.PageSetup.ColumnCount = cnt;
                     doc.PageSetup.ColumnGapMm = gap;
                     if (HasFlag(args, "--line")) doc.PageSetup.ColumnDivideLine = true;
                     doc.XmlApplyColumns();
@@ -354,7 +409,7 @@ namespace HwpAiAssistant
                         return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai header-footer <file> [options]");
                     string file = args[1];
                     var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
-                    if (File.Exists(file)) doc.LoadFromFile(file);
+                    doc.LoadFromFile(file);
                     string hdr = GetOpt(args, "--header");
                     string ftr = GetOpt(args, "--footer");
                     string pnum = GetOpt(args, "--page-number");
@@ -364,8 +419,18 @@ namespace HwpAiAssistant
                     string hLine = GetOpt(args, "--header-line");
                     if (hdr != null) doc.PageSetup.HeaderText = hdr;
                     if (ftr != null) doc.PageSetup.FooterText = ftr;
-                    if (!string.IsNullOrEmpty(hAlign)) doc.PageSetup.HeaderAlign = hAlign.ToUpperInvariant();
-                    if (!string.IsNullOrEmpty(fAlign)) doc.PageSetup.FooterAlign = fAlign.ToUpperInvariant();
+                    if (hAlign != null)
+                    {
+                        if (!ValidHorzAligns.Contains(hAlign))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --header-align '" + hAlign + "'. Valid values: left, center, right.");
+                        doc.PageSetup.HeaderAlign = hAlign.ToUpperInvariant();
+                    }
+                    if (fAlign != null)
+                    {
+                        if (!ValidHorzAligns.Contains(fAlign))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --footer-align '" + fAlign + "'. Valid values: left, center, right.");
+                        doc.PageSetup.FooterAlign = fAlign.ToUpperInvariant();
+                    }
                     if (HasFlag(args, "--hide-first")) doc.PageSetup.HideFirstPageHeaderFooter = true;
                     if (HasFlag(args, "--show-first")) doc.PageSetup.HideFirstPageHeaderFooter = false;
                     if (hLine != null)
@@ -376,7 +441,7 @@ namespace HwpAiAssistant
                             return Fail(jsonMode, CliErrorCodes.InvalidOption, "--header-line: " + lerr);
                         doc.PageSetup.HeaderLine = lt == "NONE" ? "" : HwpBorderSpec.Format(lt, lw, lc);
                     }
-                    if (!string.IsNullOrEmpty(pnum))
+                    if (pnum != null)
                     {
                         string p = pnum.ToLowerInvariant();
                         if (p == "none") doc.PageSetup.PageNumberPos = HwpPageNumberPosition.None;
@@ -388,8 +453,12 @@ namespace HwpAiAssistant
                         else if (p == "bottom-center") doc.PageSetup.PageNumberPos = HwpPageNumberPosition.BottomCenter;
                         else return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --page-number value '" + pnum + "'. Valid values: none, top-left, top-center, top-right, bottom-left, bottom-center, bottom-right.");
                     }
-                    if (!string.IsNullOrEmpty(fmt))
+                    if (fmt != null)
+                    {
+                        if (!ValidPageNumberFormats.Contains(fmt))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --num-format '" + fmt + "'. Valid values: DIGIT, CIRCLED_DIGIT, ROMAN_CAPITAL, HANGUL_SYLLABLE (and other KS X 6101 number formats).");
                         doc.PageSetup.PageNumberFormat = fmt.ToUpperInvariant();
+                    }
                     doc.XmlApplyHeaderFooter();
                     doc.SaveToFile(file);
                     string fullPath = Path.GetFullPath(file);
@@ -435,7 +504,7 @@ namespace HwpAiAssistant
                     string color = GetOpt(args, "--color");
                     if (color != null)
                     {
-                        if (!Regex.IsMatch(color, "^#[0-9A-Fa-f]{6}$"))
+                        if (!IsValidHexColor(color))
                             return Fail(jsonMode, CliErrorCodes.InvalidOption, "--color must be in #RRGGBB format: " + color);
                         ps.PageBorderColor = color.ToUpperInvariant();
                     }
@@ -454,7 +523,12 @@ namespace HwpAiAssistant
                     if (HasFlag(args, "--footer-inside")) ps.PageBorderFooterInside = true;
                     if (HasFlag(args, "--no-footer-inside")) ps.PageBorderFooterInside = false;
                     string bg = GetOpt(args, "--bg");
-                    if (bg != null) ps.PageBackgroundColor = bg;
+                    if (bg != null)
+                    {
+                        if (!IsValidHexColorOrNone(bg))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "--bg must be in #RRGGBB format or 'none': " + bg);
+                        ps.PageBackgroundColor = bg.Equals("none", StringComparison.OrdinalIgnoreCase) ? "none" : bg.ToUpperInvariant();
+                    }
                     doc.XmlApplyPageBorder();
                     doc.SaveToFile(file);
                     string fullPath = Path.GetFullPath(file);
@@ -490,7 +564,19 @@ namespace HwpAiAssistant
                     string font = GetOpt(args, "--font");
                     double sizePt = ParseDoubleOpt(args, "--size", -1, MinFontPt, MaxFontPt);
                     string color = GetOpt(args, "--color");
+                    if (color != null)
+                    {
+                        if (!IsValidHexColor(color))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "--color must be in #RRGGBB format: " + color);
+                        color = color.ToUpperInvariant();
+                    }
                     string align = GetOpt(args, "--align");
+                    if (align != null)
+                    {
+                        if (!ValidParaAligns.Contains(align))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --align '" + align + "'. Valid values: justify, left, center, right.");
+                        align = align.ToUpperInvariant();
+                    }
                     double lineSp = ParseDoubleOpt(args, "--line-spacing", -1, MinLineSpacingPercent, MaxLineSpacingPercent);
                     bool bold = HasFlag(args, "--bold");
                     bool italic = HasFlag(args, "--italic");
@@ -687,7 +773,7 @@ namespace HwpAiAssistant
                     if (type != "FOOTNOTE" && type != "ENDNOTE")
                         return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --type '" + type + "'. Valid values: FOOTNOTE, ENDNOTE.");
                     var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
-                    if (File.Exists(file)) doc.LoadFromFile(file);
+                    doc.LoadFromFile(file);
                     var fn = doc.AddFootnote(text, type);
                     doc.SaveToFile(file);
                     string fullPath = Path.GetFullPath(file);
@@ -877,8 +963,7 @@ namespace HwpAiAssistant
                     }
                     else
                     {
-                        count = doc.CountTextOccurrencesInDocument(oldText);
-                        if (!doc.ReplaceTextInDocument(oldText, newText, out err))
+                        if (!doc.ReplaceTextInDocument(oldText, newText, out count, out err))
                         {
                             return Fail(jsonMode, CliErrorCodes.NoMatch, err);
                         }
@@ -958,7 +1043,7 @@ namespace HwpAiAssistant
                     string rowsSpec = GetOpt(args, "--rows");
                     bool forceNew = HasFlag(args, "--new");
                     var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
-                    if (File.Exists(file)) doc.LoadFromFile(file);
+                    doc.LoadFromFile(file);
                     var rows = ParseCliTableRows(rowsSpec);
                     string err;
                     if (!doc.CreateOrFillTableFromRows(rows, out err, forceNew ? "new_table" : null, null))
@@ -1166,14 +1251,36 @@ namespace HwpAiAssistant
                         return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai fill <file> --set \"name=value\" [--from <values.txt>] [--out <out.hwpx>] [--allow-missing]");
                     string file = args[1];
                     string outFile = GetOpt(args, "--out") ?? file;
+                    if (!StandaloneHwpDocument.IsSupportedDocumentExtension(outFile))
+                    {
+                        string badExt = Path.GetExtension(outFile) ?? "";
+                        return Fail(jsonMode, CliErrorCodes.InvalidOption,
+                            "Unsupported document extension '" + badExt + "'. Supported formats: .hwpx, .hwp, .hml.");
+                    }
                     var values = new List<KeyValuePair<string, string>>();
                     var setSpecs = new List<string>(GetOpts(args, "--set"));
                     string fromFile = GetOpt(args, "--from");
+                    string encodingOpt = GetOpt(args, "--encoding");
+                    bool hasEncodingFlag = HasFlag(args, "--encoding") || encodingOpt != null;
+                    if (hasEncodingFlag)
+                    {
+                        if (string.IsNullOrWhiteSpace(encodingOpt))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "--encoding must specify a text encoding name (for example utf-8 or cp949).");
+                        try
+                        {
+                            StandaloneHwpDocument.ValidateTextEncoding(encodingOpt);
+                        }
+                        catch (InvalidDataException ex)
+                        {
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, ex.Message);
+                        }
+                    }
                     if (!string.IsNullOrEmpty(fromFile))
                     {
                         if (!File.Exists(fromFile))
                             return Fail(jsonMode, CliErrorCodes.FileNotFound, "Values file not found: " + fromFile);
-                        setSpecs.AddRange(File.ReadAllLines(fromFile, Encoding.UTF8).Where(l => l.Trim().Length > 0 && !l.TrimStart().StartsWith("#")));
+                        string fromContent = StandaloneHwpDocument.ReadTextFileStrict(fromFile, encodingOpt, inspectXmlDeclaration: false);
+                        setSpecs.AddRange(fromContent.Replace("\r\n", "\n").Replace("\r", "\n").Split('\n').Where(l => l.Trim().Length > 0 && !l.TrimStart().StartsWith("#")));
                     }
                     foreach (string spec in setSpecs)
                     {
@@ -1266,10 +1373,34 @@ namespace HwpAiAssistant
                         return Fail(jsonMode, outOfRange ? CliErrorCodes.CellIndex : CliErrorCodes.InvalidOption, "--col: " + selErr);
                     string text = GetOpt(args, "--text");
                     string bg = GetOpt(args, "--bg");
+                    if (bg != null)
+                    {
+                        if (!IsValidHexColorOrNone(bg))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "--bg must be in #RRGGBB format or 'none': " + bg);
+                        bg = bg.Equals("none", StringComparison.OrdinalIgnoreCase) ? "none" : bg.ToUpperInvariant();
+                    }
                     string color = GetOpt(args, "--color");
+                    if (color != null)
+                    {
+                        if (!IsValidHexColor(color))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "--color must be in #RRGGBB format: " + color);
+                        color = color.ToUpperInvariant();
+                    }
                     string font = GetOpt(args, "--font");
                     string align = GetOpt(args, "--align");
+                    if (align != null)
+                    {
+                        if (!ValidParaAligns.Contains(align))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --align '" + align + "'. Valid values: left, center, right, justify.");
+                        align = align.ToUpperInvariant();
+                    }
                     string valign = GetOpt(args, "--valign");
+                    if (valign != null)
+                    {
+                        if (!ValidVertAligns.Contains(valign))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --valign '" + valign + "'. Valid values: top, center, bottom.");
+                        valign = valign.ToUpperInvariant();
+                    }
                     double size = ParseDoubleOpt(args, "--size", -1, MinFontPt, MaxFontPt);
                     // Borders: --border (all 4 sides), --outline (outer perimeter of selection), --border-left/right/top/bottom (single side). Later options override earlier ones.
                     string[] borderOpts = { "--border", "--outline", "--border-left", "--border-right", "--border-top", "--border-bottom" };
@@ -1381,7 +1512,12 @@ namespace HwpAiAssistant
                             return Fail(jsonMode, CliErrorCodes.InvalidOption, "--heights: " + err);
                         t.RowHeightsMm = list;
                     }
-                    if (!string.IsNullOrEmpty(align)) t.TableHorzAlign = align.ToUpperInvariant();
+                    if (align != null)
+                    {
+                        if (!ValidHorzAligns.Contains(align))
+                            return Fail(jsonMode, CliErrorCodes.InvalidOption, "Invalid --align '" + align + "'. Valid values: left, center, right.");
+                        t.TableHorzAlign = align.ToUpperInvariant();
+                    }
                     bool hasHeaderFlag = HasFlag(args, "--no-header") || HasFlag(args, "--header");
                     if (HasFlag(args, "--no-header")) t.FirstRowIsHeader = false;
                     if (HasFlag(args, "--header")) t.FirstRowIsHeader = true;
@@ -1412,22 +1548,27 @@ namespace HwpAiAssistant
                 if (cmd == "export")
                 {
                     if (args.Length < 2)
-                        return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi N]");
+                        return Fail(jsonMode, CliErrorCodes.Usage, "Missing <file> argument. Usage: hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi N] [--no-overwrite]");
                     string inFile = args[1];
                     string outFile = GetOpt(args, "--out") ?? (args.Length >= 3 && !args[2].StartsWith("-") ? args[2] : null);
                     if (string.IsNullOrEmpty(outFile))
                         return Fail(jsonMode, CliErrorCodes.Usage, "Specify output file path with --out <out.hwpx|.hwp|.hml|.pdf|.png>.");
+                    bool noOverwrite = HasFlag(args, "--no-overwrite");
                     string outExt = (Path.GetExtension(outFile) ?? "").ToLowerInvariant();
                     if (outExt == ".pdf" || outExt == ".png")
-                        return ExportRendered(jsonMode, inFile, outFile, outExt, args);
+                        return ExportRendered(jsonMode, inFile, outFile, outExt, args, noOverwrite);
                     // .txt is not an export format: the engine would write an .hwpx archive into it.
                     if (outExt != ".hwpx" && outExt != ".hwp" && outExt != ".hml")
-                        return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unsupported export extension '" + outExt + "'. Supported formats: .hwpx, .hwp, .hml, .pdf, .png.");
+                        return Fail(jsonMode, CliErrorCodes.InvalidOption, "Unsupported export extension '" + outExt + "' for '" + outFile + "'. Supported formats: .hwpx, .hwp, .hml, .pdf, .png.");
+                    string outFullPath = Path.GetFullPath(outFile);
+                    if (noOverwrite && (File.Exists(outFullPath) || Directory.Exists(outFullPath)))
+                        return Fail(jsonMode, CliErrorCodes.FileExists,
+                            "The file already exists: " + outFullPath +
+                            ". Ask the user before replacing it, then call again with overwrite=true, or choose a new file name.");
                     var doc = new StandaloneHwpDocument { AllowContentLoss = forceMode };
                     doc.LoadFromFile(inFile);
                     doc.SaveToFile(outFile);
                     string inFullPath = Path.GetFullPath(inFile);
-                    string outFullPath = Path.GetFullPath(outFile);
                     if (jsonMode)
                     {
                         Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
@@ -1493,7 +1634,7 @@ namespace HwpAiAssistant
         }
 
         // export to .pdf or .png: draw the pages with the built-in renderer (no desktop word processor needed)
-        private static int ExportRendered(bool jsonMode, string inFile, string outFile, string outExt, string[] args)
+        private static int ExportRendered(bool jsonMode, string inFile, string outFile, string outExt, string[] args, bool noOverwrite)
         {
             if (!File.Exists(inFile))
                 return Fail(jsonMode, CliErrorCodes.FileNotFound, "Document file not found: " + inFile);
@@ -1523,7 +1664,11 @@ namespace HwpAiAssistant
                 HwpAiAssistant.Render.RenderOutput r;
                 try
                 {
-                    r = HwpAiAssistant.Render.HwpxRenderer.Render(source, outFile, new HwpAiAssistant.Render.RenderOptions { Dpi = dpi, Page = page });
+                    r = HwpAiAssistant.Render.HwpxRenderer.Render(source, outFile, new HwpAiAssistant.Render.RenderOptions { Dpi = dpi, Page = page, NoOverwrite = noOverwrite });
+                }
+                catch (HwpAiAssistant.Render.RenderFileExistsException fex)
+                {
+                    return Fail(jsonMode, CliErrorCodes.FileExists, fex.Message);
                 }
                 catch (HwpAiAssistant.Render.RenderOptionException rex)
                 {
@@ -1637,8 +1782,15 @@ namespace HwpAiAssistant
                 doc.PageSetup.ApplyMarginPreset(preset);
 
             string orient = GetOpt(args, "--orientation");
-            if (!string.IsNullOrEmpty(orient))
-                doc.PageSetup.IsLandscape = orient.Equals("landscape", StringComparison.OrdinalIgnoreCase);
+            if (orient != null)
+            {
+                if (orient.Equals("landscape", StringComparison.OrdinalIgnoreCase))
+                    doc.PageSetup.IsLandscape = true;
+                else if (orient.Equals("portrait", StringComparison.OrdinalIgnoreCase))
+                    doc.PageSetup.IsLandscape = false;
+                else
+                    throw new CliException(CliErrorCodes.InvalidOption, "Invalid --orientation '" + orient + "'. Valid values: portrait, landscape.");
+            }
 
             double top = ParseDoubleOpt(args, "--top", -1, 0, MaxMarginMm);
             double bottom = ParseDoubleOpt(args, "--bottom", -1, 0, MaxMarginMm);
@@ -1846,14 +1998,14 @@ namespace HwpAiAssistant
             "  hwp-ai cell <file> [--table 0] [--row \"*|0|1-3\"] [--col \"*|0,2\"] [--text \"...\"] [--bg \"#EEF3F8\"] [--bold|--no-bold] [--align left|center|right] [--valign top|center|bottom] [--size 10] [--color \"#000000\"] [--font \"...\"] [--border \"TYPE:width:#RRGGBB\"|none] [--outline \"...\"] [--border-left|--border-right|--border-top|--border-bottom \"...\"] [--json]   # Format selected table cells",
             "  hwp-ai field <file> (--match \"@placeholder\" [--all] [--paragraph N] | --table T --row R --col C [--match \"@placeholder\"] | --paragraph N) [--name \"fieldName\"] --direction \"prompt in the document language\" [--help-text \"help\"] [--value \"initial\"] [--json]   # Create HWP click-here (CLICK_HERE) fields",
             "  hwp-ai fields <file> [--json]                              # List click-here fields and values in the document",
-            "  hwp-ai fill <file> --set \"name=value\" [--set ...] [--from values.txt] [--out filled.hwpx] [--allow-missing] [--json]   # Fill click-here fields with values",
+            "  hwp-ai fill <file> --set \"name=value\" [--set ...] [--from values.txt] [--encoding utf-8|cp949] [--out filled.hwpx] [--allow-missing] [--json]   # Fill click-here fields with values",
             "  hwp-ai footnote <file> --text \"note text\" [--type FOOTNOTE|ENDNOTE] [--json]   # Append a footnote or endnote",
             "  hwp-ai insert-text <file> --text \"...\" [--after \"anchor\"] [--json]   # Insert paragraph(s) after matching anchor text or at the end",
             "  hwp-ai replace <file> --old \"search\" --new \"replacement\" [--nth N] [--json]   # Find and replace text across paragraphs and tables (--nth: only the Nth occurrence, .hwpx)",
             "  hwp-ai read <file> [--format context|markdown|json] [--json]   # Read document structure, tables, paragraphs, and footnotes",
             "  hwp-ai stats <file> [--json]                               # Compute character, word, line, paragraph, table, page, and wongoji counts",
             "  hwp-ai layout <file.hwpx|.hwp> [--detail] [--verify] [--json] # Page count, where each page starts, and which tables split across pages (no word processor needed)",
-            "  hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi 150] [--json]   # Convert format, or draw pages to PDF or PNG (one PNG per page: name-1.png, ...)",
+            "  hwp-ai export <in.hwpx|.hwp|.hml> --out <out.hwpx|.hwp|.hml|.pdf|.png> [--page N] [--dpi 150] [--no-overwrite] [--json]   # Convert format, or draw pages to PDF or PNG (one PNG per page: name-1.png, ...)",
             "  hwp-ai mcp [--root <dir>]                                   # Run an MCP server on stdio for MCP clients (HWPAI_ROOT limits file paths to one folder)",
             "  hwp-ai setup [--yes] [--root <dir> | --no-root] [--no-path] [--no-apps]   # Install for people: copy to a user folder, add to PATH, register the MCP server with AI apps (also runs on double-click)",
             "  hwp-ai sign-stamp <file> --name \"...\"                   # (Unsupported in CLI, E_UNSUPPORTED, exit code 2)",

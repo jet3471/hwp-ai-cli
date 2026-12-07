@@ -21,6 +21,11 @@ namespace HwpAiAssistant
     /// </summary>
     internal static class HwpSecurity
     {
+        static HwpSecurity()
+        {
+            try { Encoding.RegisterProvider(CodePagesEncodingProvider.Instance); } catch { }
+        }
+
         public const int MaxArchiveEntries = 10_000;
         public const long MaxXmlBytes = 64L * 1024L * 1024L;
         public const long MaxBinaryEntryBytes = 128L * 1024L * 1024L;
@@ -156,13 +161,112 @@ namespace HwpAiAssistant
             }
         }
 
-        public static string ReadFileTextWithLimit(string path, long maxBytes)
+        public static string ReadFileTextWithLimit(string path, long maxBytes, bool inspectXmlDeclaration = true, string explicitEncoding = null)
         {
             byte[] bytes = ReadFileBytesWithLimit(path, maxBytes);
-            using (var ms = new MemoryStream(bytes, false))
-            using (var sr = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
+            return DecodeTextBytes(bytes, inspectXmlDeclaration, explicitEncoding);
+        }
+
+        internal static Encoding ResolveEncodingStrict(string encodingName)
+        {
+            if (string.IsNullOrWhiteSpace(encodingName))
+                throw new InvalidDataException("Text encoding name is empty.");
+            string norm = encodingName.Trim().ToLowerInvariant();
+            if (norm == "utf-8" || norm == "utf8")
+                return new UTF8Encoding(false, throwOnInvalidBytes: true);
+            if (norm == "utf-16" || norm == "utf-16le" || norm == "utf16" || norm == "ucs-2")
+                return new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
+            if (norm == "utf-16be")
+                return new UnicodeEncoding(bigEndian: true, byteOrderMark: false, throwOnInvalidBytes: true);
+            if (norm == "utf-32" || norm == "utf-32le")
+                return new UTF32Encoding(bigEndian: false, byteOrderMark: false, throwOnInvalidCharacters: true);
+            if (norm == "utf-32be")
+                return new UTF32Encoding(bigEndian: true, byteOrderMark: false, throwOnInvalidCharacters: true);
+            try
             {
-                return sr.ReadToEnd();
+                if (norm == "cp949" || norm == "ms949" || norm == "windows-949" || norm == "x-windows-949" ||
+                    norm == "uhc" || norm == "euc-kr" || norm == "euckr" ||
+                    norm == "ks_c_5601-1987" || norm == "ksc5601" || norm == "ksc_5601" || norm == "korean")
+                {
+                    return Encoding.GetEncoding(949, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+                }
+                return Encoding.GetEncoding(encodingName.Trim(), EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidDataException("Unsupported text encoding '" + encodingName + "': " + ex.Message, ex);
+            }
+        }
+
+        internal static string DecodeTextBytes(byte[] bytes, bool inspectXmlDeclaration, string explicitEncoding = null)
+        {
+            if (bytes == null || bytes.Length == 0) return "";
+            try
+            {
+                if (!string.IsNullOrEmpty(explicitEncoding))
+                {
+                    Encoding enc = ResolveEncodingStrict(explicitEncoding);
+                    int start = 0;
+                    if (enc is UTF8Encoding && bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                        start = 3;
+                    else if (enc is UTF32Encoding)
+                    {
+                        bool be = enc.CodePage == 12001;
+                        if (!be && bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+                            start = 4;
+                        else if (be && bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+                            start = 4;
+                    }
+                    else if (enc is UnicodeEncoding)
+                    {
+                        bool be = enc.CodePage == 1201;
+                        if (!be && bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                            start = 2;
+                        else if (be && bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                            start = 2;
+                    }
+                    return enc.GetString(bytes, start, bytes.Length - start);
+                }
+
+                // 1. Byte Order Mark detection (check UTF-32 before UTF-16 because UTF-32LE starts with FF FE)
+                if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+                    return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes, 3, bytes.Length - 3);
+                if (bytes.Length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xFE && bytes[2] == 0x00 && bytes[3] == 0x00)
+                    return new UTF32Encoding(bigEndian: false, byteOrderMark: false, throwOnInvalidCharacters: true).GetString(bytes, 4, bytes.Length - 4);
+                if (bytes.Length >= 4 && bytes[0] == 0x00 && bytes[1] == 0x00 && bytes[2] == 0xFE && bytes[3] == 0xFF)
+                    return new UTF32Encoding(bigEndian: true, byteOrderMark: false, throwOnInvalidCharacters: true).GetString(bytes, 4, bytes.Length - 4);
+                if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+                    return new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true).GetString(bytes, 2, bytes.Length - 2);
+                if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+                    return new UnicodeEncoding(bigEndian: true, byteOrderMark: false, throwOnInvalidBytes: true).GetString(bytes, 2, bytes.Length - 2);
+
+                // 2. XML declaration encoding="..." (e.g., EUC-KR / CP949 HML)
+                if (inspectXmlDeclaration)
+                {
+                    int probeLen = Math.Min(bytes.Length, 512);
+                    string head = Encoding.ASCII.GetString(bytes, 0, probeLen).TrimStart();
+                    if (head.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int declEnd = head.IndexOf("?>", StringComparison.Ordinal);
+                        if (declEnd > 0)
+                        {
+                            string decl = head.Substring(0, declEnd);
+                            var mEnc = Regex.Match(decl, @"\bencoding\s*=\s*[""']([^""']+)[""']", RegexOptions.IgnoreCase, RegexTimeout);
+                            if (mEnc.Success)
+                            {
+                                Encoding declaredEnc = ResolveEncodingStrict(mEnc.Groups[1].Value);
+                                return declaredEnc.GetString(bytes);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Default to strict UTF-8 (fail on invalid byte sequences rather than silently corrupting characters)
+                return new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes);
+            }
+            catch (DecoderFallbackException ex)
+            {
+                throw new InvalidDataException("File contains invalid byte sequences for its text encoding.", ex);
             }
         }
 
@@ -211,45 +315,308 @@ namespace HwpAiAssistant
             var tables = new List<HmlTableInfo>();
             if (string.IsNullOrEmpty(hml)) return tables;
 
-            int idx = 1;
-            foreach (Match tm in Regex.Matches(hml, @"<TABLE\b[^>]*>([\s\S]*?)</TABLE>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+            try
             {
-                var tInfo = new HmlTableInfo
+                var doc = HwpSecurity.ParseXml(hml);
+                if (doc.Root != null)
                 {
-                    Index = idx++,
-                    Rows = new List<string[]>(),
-                    FirstNonEmptyCell = null,
-                    EmptyCellCount = 0
-                };
-                int totalCells = 0;
-                foreach (Match rm in Regex.Matches(tm.Groups[1].Value, @"<ROW\b[^>]*>([\s\S]*?)</ROW>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
-                {
-                    if (tInfo.Rows.Count >= HwpSecurity.MaxTableRows)
-                        throw new InvalidDataException("HML table row count exceeds maximum allowed limit.");
-                    var cells = new List<string>();
-                    foreach (Match cellMatch in Regex.Matches(rm.Groups[1].Value, @"<CELL\b[^>]*>([\s\S]*?)</CELL>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
-                    {
-                        if (cells.Count >= HwpSecurity.MaxTableCols || totalCells >= HwpSecurity.MaxTableCells)
-                            throw new InvalidDataException("HML table dimensions exceed maximum allowed limits.");
-                        string cellText = ExtractPlainCharsFromHmlFragment(cellMatch.Groups[1].Value).Replace("\r\n", " ").Replace("\n", " ").Trim();
-                        if (string.IsNullOrEmpty(cellText))
-                        {
-                            tInfo.EmptyCellCount++;
-                        }
-                        else if (tInfo.FirstNonEmptyCell == null)
-                        {
-                            tInfo.FirstNonEmptyCell = cellText;
-                        }
-                        cells.Add(cellText);
-                        totalCells++;
-                    }
-                    if (cells.Count > 0)
-                        tInfo.Rows.Add(cells.ToArray());
+                    int idx = 1;
+                    CollectTopLevelTables(doc.Root, tables, ref idx);
+                    return tables;
                 }
-                if (tInfo.Rows.Count > 0)
+            }
+            catch (XmlException)
+            {
+                // Fallback to depth-balanced scan for non-document HML fragments
+            }
+
+            int fragIdx = 1;
+            foreach (string tblBody in ExtractTopLevelTagBodies(hml, "TABLE"))
+            {
+                var tInfo = ParseTableFromBalancedMarkup(tblBody, fragIdx);
+                if (tInfo != null && tInfo.Rows.Count > 0)
+                {
                     tables.Add(tInfo);
+                    fragIdx++;
+                }
             }
             return tables;
+        }
+
+        private static void CollectTopLevelTables(XElement parent, List<HmlTableInfo> tables, ref int idx)
+        {
+            foreach (var child in parent.Elements())
+            {
+                if (child.Name.LocalName.Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tInfo = ParseTableElement(child, idx);
+                    if (tInfo != null && tInfo.Rows.Count > 0)
+                    {
+                        tables.Add(tInfo);
+                        idx++;
+                    }
+                }
+                else
+                {
+                    CollectTopLevelTables(child, tables, ref idx);
+                }
+            }
+        }
+
+        internal static HmlTableInfo ParseTableElement(XElement tblEl, int index)
+        {
+            if (tblEl == null) return null;
+            var tInfo = new HmlTableInfo
+            {
+                Index = index,
+                Rows = new List<string[]>(),
+                FirstNonEmptyCell = null,
+                EmptyCellCount = 0
+            };
+            int totalCells = 0;
+            foreach (var rowEl in tblEl.Elements())
+            {
+                if (!rowEl.Name.LocalName.Equals("ROW", StringComparison.OrdinalIgnoreCase)) continue;
+                if (tInfo.Rows.Count >= HwpSecurity.MaxTableRows)
+                    throw new InvalidDataException("HML table row count exceeds maximum allowed limit.");
+                var cells = new List<string>();
+                foreach (var cellEl in rowEl.Elements())
+                {
+                    if (!cellEl.Name.LocalName.Equals("CELL", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (cells.Count >= HwpSecurity.MaxTableCols || totalCells >= HwpSecurity.MaxTableCells)
+                        throw new InvalidDataException("HML table dimensions exceed maximum allowed limits.");
+                    string cellText = ExtractPlainCharsFromHmlCellElement(cellEl).Replace("\r\n", " ").Replace("\n", " ").Trim();
+                    if (string.IsNullOrEmpty(cellText))
+                        tInfo.EmptyCellCount++;
+                    else if (tInfo.FirstNonEmptyCell == null)
+                        tInfo.FirstNonEmptyCell = cellText;
+                    cells.Add(cellText);
+                    totalCells++;
+                }
+                if (cells.Count > 0)
+                    tInfo.Rows.Add(cells.ToArray());
+            }
+            return tInfo;
+        }
+
+        internal static string ExtractHmlCharText(XElement charEl)
+        {
+            if (charEl == null) return "";
+            var sb = new StringBuilder();
+            foreach (var node in charEl.Nodes())
+            {
+                if (node is XText xt)
+                {
+                    sb.Append(xt.Value);
+                }
+                else if (node is XElement xe)
+                {
+                    if (xe.Name.LocalName.Equals("LINEBREAK", StringComparison.OrdinalIgnoreCase))
+                        sb.Append('\n');
+                    else
+                        sb.Append('\t');
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string ExtractPlainCharsFromHmlCellElement(XElement cellEl)
+        {
+            var sb = new StringBuilder();
+            var paraLists = cellEl.Elements().Where(e => e.Name.LocalName.Equals("PARALIST", StringComparison.OrdinalIgnoreCase)).ToList();
+            IEnumerable<XElement> paragraphs = paraLists.Count > 0
+                ? paraLists.SelectMany(pl => pl.Elements().Where(e => e.Name.LocalName.Equals("P", StringComparison.OrdinalIgnoreCase)))
+                : cellEl.Elements().Where(e => e.Name.LocalName.Equals("P", StringComparison.OrdinalIgnoreCase));
+
+            foreach (var pEl in paragraphs)
+            {
+                var lineSb = new StringBuilder();
+                AppendDirectHmlParagraphChars(pEl, lineSb);
+                if (lineSb.Length > 0)
+                {
+                    if (sb.Length > 0) sb.AppendLine();
+                    sb.Append(lineSb.ToString());
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static void AppendDirectHmlParagraphChars(XElement container, StringBuilder sb)
+        {
+            foreach (var child in container.Elements())
+            {
+                string local = child.Name.LocalName;
+                if (local.Equals("CHAR", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.Append(ExtractHmlCharText(child));
+                }
+                else if (local.Equals("TEXT", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendDirectHmlParagraphChars(child, sb);
+                }
+            }
+        }
+
+        private static HmlTableInfo ParseTableFromBalancedMarkup(string tblBody, int index)
+        {
+            var tInfo = new HmlTableInfo
+            {
+                Index = index,
+                Rows = new List<string[]>(),
+                FirstNonEmptyCell = null,
+                EmptyCellCount = 0
+            };
+            int totalCells = 0;
+            foreach (string rowBody in ExtractTopLevelTagBodies(tblBody, "ROW"))
+            {
+                if (tInfo.Rows.Count >= HwpSecurity.MaxTableRows)
+                    throw new InvalidDataException("HML table row count exceeds maximum allowed limit.");
+                var cells = new List<string>();
+                foreach (string cellBody in ExtractTopLevelTagBodies(rowBody, "CELL"))
+                {
+                    if (cells.Count >= HwpSecurity.MaxTableCols || totalCells >= HwpSecurity.MaxTableCells)
+                        throw new InvalidDataException("HML table dimensions exceed maximum allowed limits.");
+                    string cleanCell = StripBalancedTags(cellBody, "TABLE");
+                    string cellText = ExtractPlainCharsFromHmlFragment(cleanCell).Replace("\r\n", " ").Replace("\n", " ").Trim();
+                    if (string.IsNullOrEmpty(cellText))
+                        tInfo.EmptyCellCount++;
+                    else if (tInfo.FirstNonEmptyCell == null)
+                        tInfo.FirstNonEmptyCell = cellText;
+                    cells.Add(cellText);
+                    totalCells++;
+                }
+                if (cells.Count > 0)
+                    tInfo.Rows.Add(cells.ToArray());
+            }
+            return tInfo;
+        }
+
+        private static List<string> ExtractTopLevelTagBodies(string xml, string tagName)
+        {
+            var results = new List<string>();
+            if (string.IsNullOrEmpty(xml)) return results;
+            int pos = 0;
+            int len = xml.Length;
+            int depth = 0;
+            int bodyStart = -1;
+
+            while (pos < len)
+            {
+                int lt = xml.IndexOf('<', pos);
+                if (lt < 0) break;
+                if (lt + 3 < len && xml[lt + 1] == '!' && xml[lt + 2] == '-' && xml[lt + 3] == '-')
+                {
+                    int endComment = xml.IndexOf("-->", lt + 4, StringComparison.Ordinal);
+                    pos = endComment >= 0 ? endComment + 3 : len;
+                    continue;
+                }
+                int gt = FindTagEnd(xml, lt + 1);
+                if (gt < 0) break;
+
+                bool isClose = lt + 1 < gt && xml[lt + 1] == '/';
+                int nameStart = isClose ? lt + 2 : lt + 1;
+                int nameEnd = nameStart;
+                while (nameEnd < gt && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '/' && xml[nameEnd] != '>')
+                    nameEnd++;
+                string name = xml.Substring(nameStart, nameEnd - nameStart);
+                bool selfClosing = !isClose && gt > lt + 1 && xml[gt - 1] == '/';
+
+                if (name.Equals(tagName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!isClose && !selfClosing)
+                    {
+                        if (depth == 0) bodyStart = gt + 1;
+                        depth++;
+                        if (depth > HwpSecurity.MaxNestingDepth)
+                            throw new InvalidDataException("HML tag nesting exceeds maximum allowed depth.");
+                    }
+                    else if (isClose && depth > 0)
+                    {
+                        depth--;
+                        if (depth == 0 && bodyStart >= 0)
+                        {
+                            results.Add(xml.Substring(bodyStart, lt - bodyStart));
+                            bodyStart = -1;
+                        }
+                    }
+                }
+                pos = gt + 1;
+            }
+            return results;
+        }
+
+        private static string StripBalancedTags(string xml, string tagName)
+        {
+            if (string.IsNullOrEmpty(xml)) return "";
+            var sb = new StringBuilder(xml.Length);
+            int pos = 0;
+            int len = xml.Length;
+            int depth = 0;
+            int lastEmit = 0;
+
+            while (pos < len)
+            {
+                int lt = xml.IndexOf('<', pos);
+                if (lt < 0) break;
+                if (lt + 3 < len && xml[lt + 1] == '!' && xml[lt + 2] == '-' && xml[lt + 3] == '-')
+                {
+                    int endComment = xml.IndexOf("-->", lt + 4, StringComparison.Ordinal);
+                    pos = endComment >= 0 ? endComment + 3 : len;
+                    continue;
+                }
+                int gt = FindTagEnd(xml, lt + 1);
+                if (gt < 0) break;
+
+                bool isClose = lt + 1 < gt && xml[lt + 1] == '/';
+                int nameStart = isClose ? lt + 2 : lt + 1;
+                int nameEnd = nameStart;
+                while (nameEnd < gt && !char.IsWhiteSpace(xml[nameEnd]) && xml[nameEnd] != '/' && xml[nameEnd] != '>')
+                    nameEnd++;
+                string name = xml.Substring(nameStart, nameEnd - nameStart);
+                bool selfClosing = !isClose && gt > lt + 1 && xml[gt - 1] == '/';
+
+                if (name.Equals(tagName, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!isClose && !selfClosing)
+                    {
+                        if (depth == 0) sb.Append(xml, lastEmit, lt - lastEmit);
+                        depth++;
+                    }
+                    else if (isClose && depth > 0)
+                    {
+                        depth--;
+                        if (depth == 0) lastEmit = gt + 1;
+                    }
+                    else if (selfClosing && depth == 0)
+                    {
+                        sb.Append(xml, lastEmit, lt - lastEmit);
+                        lastEmit = gt + 1;
+                    }
+                }
+                pos = gt + 1;
+            }
+            if (depth == 0 && lastEmit < len)
+                sb.Append(xml, lastEmit, len - lastEmit);
+            return sb.ToString();
+        }
+
+        private static int FindTagEnd(string xml, int start)
+        {
+            char quote = '\0';
+            for (int i = start; i < xml.Length; i++)
+            {
+                char c = xml[i];
+                if (quote != '\0')
+                {
+                    if (c == quote) quote = '\0';
+                }
+                else
+                {
+                    if (c == '"' || c == '\'') quote = c;
+                    else if (c == '>') return i;
+                }
+            }
+            return -1;
         }
 
         private static string ExtractPlainCharsFromHmlFragment(string frag)

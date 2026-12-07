@@ -1960,10 +1960,15 @@ namespace HwpAiAssistant
             }
         }
 
+        private static string NormalizeSearchText(string text)
+        {
+            return (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+        }
+
         public int CountTextOccurrencesInDocument(string searchText)
         {
             if (string.IsNullOrEmpty(searchText)) return 0;
-            string normSearch = searchText.Replace("\r\n", "\n").Replace("\r", "\n").Trim();
+            string normSearch = NormalizeSearchText(searchText);
             if (string.IsNullOrEmpty(normSearch)) return 0;
 
             int count = 0;
@@ -1991,7 +1996,8 @@ namespace HwpAiAssistant
 
         private static int CountInString(string source, string target)
         {
-            string normSrc = (source ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+            if (string.IsNullOrEmpty(target)) return 0;
+            string normSrc = NormalizeSearchText(source);
             int cnt = 0;
             int idx = 0;
             while ((idx = normSrc.IndexOf(target, idx, StringComparison.Ordinal)) >= 0)
@@ -2004,23 +2010,42 @@ namespace HwpAiAssistant
 
         public bool ReplaceTextInDocument(string oldText, string newText, out string errorMsg)
         {
+            int ignoredCount;
+            return ReplaceTextInDocument(oldText, newText, out ignoredCount, out errorMsg);
+        }
+
+        public bool ReplaceTextInDocument(string oldText, string newText, out int replacedCount, out string errorMsg)
+        {
+            replacedCount = 0;
             errorMsg = null;
             if (string.IsNullOrEmpty(oldText))
             {
                 errorMsg = "Search text (--old) is empty.";
                 return false;
             }
+            string normOld = NormalizeSearchText(oldText);
+            string rep = NormalizeSearchText(newText);
             PushUndoSnapshot();
-            int found = 0;
-            string rep = newText ?? "";
+            int xmlReplaced = 0;
+            if (HasLosslessHwpxDom)
+            {
+                xmlReplaced = XmlReplaceText(normOld, rep);
+                if (xmlReplaced <= 0)
+                {
+                    errorMsg = "Target text was not found in the document.";
+                    return false;
+                }
+            }
+            int modelFound = 0;
             foreach (var b in Blocks)
             {
                 if (b.Kind == StandaloneBlockKind.Paragraph && !string.IsNullOrEmpty(b.Text))
                 {
-                    if (b.Text.Contains(oldText))
+                    string normPara = NormalizeSearchText(b.Text);
+                    if (normPara.Contains(normOld))
                     {
-                        found += CountInString(b.Text, oldText);
-                        b.Text = b.Text.Replace(oldText, rep);
+                        modelFound += CountInString(normPara, normOld);
+                        b.Text = normPara.Replace(normOld, rep);
                     }
                 }
                 else if (b.Kind == StandaloneBlockKind.Table)
@@ -2030,23 +2055,23 @@ namespace HwpAiAssistant
                     {
                         for (int c = 0; c < b.CellGrid[r].Count; c++)
                         {
-                            string cellTxt = b.CellGrid[r][c].Text ?? "";
-                            if (!string.IsNullOrEmpty(cellTxt) && cellTxt.Contains(oldText))
+                            string cellTxt = NormalizeSearchText(b.CellGrid[r][c].Text);
+                            if (!string.IsNullOrEmpty(cellTxt) && cellTxt.Contains(normOld))
                             {
-                                found += CountInString(cellTxt, oldText);
-                                b.CellGrid[r][c].Text = cellTxt.Replace(oldText, rep);
+                                modelFound += CountInString(cellTxt, normOld);
+                                b.CellGrid[r][c].Text = cellTxt.Replace(normOld, rep);
                             }
                         }
                     }
                     b.SyncRowsFromCellGrid();
                 }
             }
-            if (found <= 0)
+            if (!HasLosslessHwpxDom && modelFound <= 0)
             {
                 errorMsg = "Target text was not found in the document.";
                 return false;
             }
-            XmlReplaceText(oldText, rep);
+            replacedCount = HasLosslessHwpxDom ? xmlReplaced : modelFound;
             NotifyChanged();
             return true;
         }
@@ -2174,7 +2199,7 @@ namespace HwpAiAssistant
                 }
                 else
                 {
-                    string txt = HwpSecurity.ReadFileTextWithLimit(path, HwpSecurity.MaxXmlBytes);
+                    string txt = HwpSecurity.ReadFileTextWithLimit(path, HwpSecurity.MaxXmlBytes, inspectXmlDeclaration: false);
                     foreach (string line in txt.Replace("\r\n", "\n").Split('\n'))
                         Blocks.Add(StandaloneDocBlock.CreateParagraph(line));
                 }
@@ -2200,17 +2225,38 @@ namespace HwpAiAssistant
             }
         }
 
+        public static readonly IReadOnlyList<string> SupportedDocumentExtensions = Array.AsReadOnly(new[] { ".hwpx", ".hwp", ".hml" });
+
+        public static string ReadTextFileStrict(string path, string explicitEncoding = null, bool inspectXmlDeclaration = false)
+        {
+            return HwpSecurity.ReadFileTextWithLimit(path, HwpSecurity.MaxXmlBytes, inspectXmlDeclaration, explicitEncoding);
+        }
+
+        public static void ValidateTextEncoding(string encodingName)
+        {
+            HwpSecurity.ResolveEncodingStrict(encodingName);
+        }
+
+        public static bool IsSupportedDocumentExtension(string path)
+        {
+            string ext = (System.IO.Path.GetExtension(path ?? "") ?? "").ToLowerInvariant();
+            return ext == ".hwpx" || ext == ".hwp" || ext == ".hml";
+        }
+
         public void SaveToFile(string path)
         {
             if (string.IsNullOrEmpty(path))
                 throw new ArgumentException("Output file path is empty.");
 
             string fullPath = System.IO.Path.GetFullPath(path);
+            string ext = (System.IO.Path.GetExtension(fullPath) ?? "").ToLowerInvariant();
+            if (ext != ".hwpx" && ext != ".hwp" && ext != ".hml")
+                throw new ArgumentException("Unsupported document extension '" + ext + "'. Supported formats: .hwpx, .hwp, .hml.");
+
             string dir = System.IO.Path.GetDirectoryName(fullPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 Directory.CreateDirectory(dir);
 
-            string ext = (System.IO.Path.GetExtension(fullPath) ?? ".hwpx").ToLowerInvariant();
             if (ext == ".hwpx")
             {
                 SaveHwpx(fullPath);
@@ -2221,20 +2267,33 @@ namespace HwpAiAssistant
                 SaveHwp5(fullPath);
                 FilePath = fullPath;
             }
-            else if (ext == ".hml")
-            {
-                EnsureNoContentLossForModelSave(".hml");
-                File.WriteAllText(fullPath, BuildHml2XString(), new UTF8Encoding(false));
-                FilePath = fullPath;
-            }
-            else if (ext == ".png" || ext == ".pdf")
-            {
-                throw new NotSupportedException("This operation is not supported in the CLI.");
-            }
             else
             {
-                SaveHwpx(fullPath);
+                SaveHml(fullPath);
                 FilePath = fullPath;
+            }
+        }
+
+        private void SaveHml(string path)
+        {
+            EnsureNoContentLossForModelSave(".hml");
+            string content = BuildHml2XString();
+            string tempPath = path + ".tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var sw = new StreamWriter(fs, new UTF8Encoding(false)))
+                {
+                    sw.Write(content);
+                }
+                CommitTempFileAtomically(tempPath, path);
+            }
+            finally
+            {
+                if (File.Exists(tempPath))
+                {
+                    try { File.Delete(tempPath); } catch { }
+                }
             }
         }
 
@@ -2360,15 +2419,20 @@ namespace HwpAiAssistant
                 }
                 bool firstSec = true;
                 var sectionBlockStarts = new List<int>();
+                var parsedSections = new SortedDictionary<int, XDocument>();
                 foreach (var kv in sectionXmls)
                 {
+                    var secDoc = HwpSecurity.ParseXml(kv.Value, LoadOptions.PreserveWhitespace);
+                    VerifyMaxNestingDepth(secDoc.Root);
+                    parsedSections[kv.Key] = secDoc;
+
                     if (!firstSec && Blocks.Count > 0)
                         Blocks.Add(StandaloneDocBlock.CreatePageBreak());
                     sectionBlockStarts.Add(Blocks.Count);
-                    ParseHwpxSectionXml(kv.Value);
+                    ParseHwpxSectionXml(kv.Value, secDoc);
                     firstSec = false;
                 }
-                InitLosslessHwpxDom(headerXml, sectionXmls, sectionBlockStarts);
+                InitLosslessHwpxDom(headerXml, sectionXmls, sectionBlockStarts, parsedSections);
             }
         }
 
@@ -2518,7 +2582,7 @@ namespace HwpAiAssistant
             }
         }
 
-        private void ParseHwpxSectionXml(string xml)
+        private void ParseHwpxSectionXml(string xml, XDocument parsedDoc = null)
         {
             // 1. Parse <hp:pagePr> & <hp:margin>
             var mPagePr = Regex.Match(xml, @"<hp:pagePr\b([^>]*)>([\s\S]*?)</hp:pagePr>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
@@ -2655,29 +2719,28 @@ namespace HwpAiAssistant
                 }
             }
 
-            string bodyXml = Regex.Replace(xml, @"<hp:(?:header|footer|footNote|endNote)\b[^>]*>[\s\S]*?</hp:(?:header|footer|footNote|endNote)>", "", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
+            XDocument secDoc = parsedDoc ?? HwpSecurity.ParseXml(xml, LoadOptions.PreserveWhitespace);
+            if (parsedDoc == null && secDoc.Root != null)
+                VerifyMaxNestingDepth(secDoc.Root);
 
-            var tblMatches = Regex.Matches(bodyXml, @"<hp:tbl\b[^>]*>([\s\S]*?)</hp:tbl>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            int lastPos = 0;
-
-            foreach (Match tm in tblMatches)
+            if (secDoc.Root != null)
             {
-                if (tm.Index > lastPos)
+                foreach (var pEl in secDoc.Root.Elements(HpNs + "p"))
                 {
-                    string beforeSegment = bodyXml.Substring(lastPos, tm.Index - lastPos);
-                    AppendHwpxParagraphsFromSegment(beforeSegment);
+                    var tblEls = pEl.Elements(HpNs + "run").Elements(HpNs + "tbl").ToList();
+                    if (tblEls.Count > 0)
+                    {
+                        foreach (var tblEl in tblEls)
+                        {
+                            var tblBlock = ParseHwpxTableElement(tblEl);
+                            if (tblBlock != null)
+                                Blocks.Add(tblBlock);
+                        }
+                        continue;
+                    }
+
+                    AppendHwpxParagraphFromElement(pEl);
                 }
-
-                var tblBlock = ParseHwpxTableElement(tm.Value, tm.Groups[1].Value);
-                if (tblBlock != null)
-                    Blocks.Add(tblBlock);
-
-                lastPos = tm.Index + tm.Length;
-            }
-
-            if (lastPos < bodyXml.Length)
-            {
-                AppendHwpxParagraphsFromSegment(bodyXml.Substring(lastPos));
             }
 
             // Assign any unlinked footnotes to the last paragraph block
@@ -2709,20 +2772,20 @@ namespace HwpAiAssistant
             return sb.ToString();
         }
 
-        private static long ReadLongAttr(string attrs, string name, long defVal)
+        private static long ReadLongAttr(XElement el, string attrName, long defVal)
         {
-            if (string.IsNullOrEmpty(attrs)) return defVal;
-            var m = Regex.Match(attrs, @"\b" + Regex.Escape(name) + @"\s*=\s*""([^""]*)""", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
+            if (el == null) return defVal;
+            var attr = el.Attribute(attrName);
             long v;
-            return (m.Success && long.TryParse(m.Groups[1].Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) ? v : defVal;
+            return (attr != null && long.TryParse(attr.Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) ? v : defVal;
         }
 
-        private StandaloneDocBlock ParseHwpxTableElement(string fullTblTag, string tblInner)
+        private StandaloneDocBlock ParseHwpxTableElement(XElement tblEl)
         {
-            var mTblOpen = Regex.Match(fullTblTag, @"<(?:hp|ns\d+):tbl\b([^>]*)", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            int declaredRows = mTblOpen.Success ? ReadIntAttr(mTblOpen.Groups[1].Value, "rowCnt", 0) : 0;
-            int declaredCols = mTblOpen.Success ? ReadIntAttr(mTblOpen.Groups[1].Value, "colCnt", 0) : 0;
-            int tblBfId = mTblOpen.Success ? ReadIntAttr(mTblOpen.Groups[1].Value, "borderFillIDRef", 3) : 3;
+            if (tblEl == null) return null;
+            int declaredRows = ReadIntAttr(tblEl, "rowCnt", 0);
+            int declaredCols = ReadIntAttr(tblEl, "colCnt", 0);
+            int tblBfId = ReadIntAttr(tblEl, "borderFillIDRef", 3);
 
             double tblWidthMm = 0.0;
             double tblHorzOffsetMm = 0.0;
@@ -2730,41 +2793,35 @@ namespace HwpAiAssistant
             bool tblTreatAsChar = true;
             string tblHorzAlign = "CENTER";
 
-            // Parse top-level table <hp:sz> and <hp:pos> before the first <hp:tr>
-            int firstTrPos = tblInner.IndexOf("<hp:tr", StringComparison.OrdinalIgnoreCase);
-            if (firstTrPos < 0) firstTrPos = tblInner.IndexOf(":tr", StringComparison.OrdinalIgnoreCase);
-            string tblHeaderPart = firstTrPos > 0 ? tblInner.Substring(0, firstTrPos) : tblInner;
-
-            var mTblSz = Regex.Match(tblHeaderPart, @"<(?:hp|ns\d+):sz\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (mTblSz.Success)
+            var szEl = tblEl.Element(HpNs + "sz");
+            if (szEl != null)
             {
-                int wHu = ReadIntAttr(mTblSz.Groups[1].Value, "width", 0);
+                int wHu = ReadIntAttr(szEl, "width", 0);
                 if (wHu > 0) tblWidthMm = HwpUnits.HwpUnitToMm(wHu);
             }
-            var mTblPos = Regex.Match(tblHeaderPart, @"<(?:hp|ns\d+):pos\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (mTblPos.Success)
+            var posEl = tblEl.Element(HpNs + "pos");
+            if (posEl != null)
             {
-                string pa = mTblPos.Groups[1].Value;
-                tblTreatAsChar = ReadIntAttr(pa, "treatAsChar", 1) == 1;
-                tblHorzAlign = ReadStrAttr(pa, "horzAlign", "CENTER").ToUpperInvariant();
-                long hOffRaw = ReadLongAttr(pa, "horzOffset", 0);
-                long vOffRaw = ReadLongAttr(pa, "vertOffset", 0);
+                tblTreatAsChar = ReadIntAttr(posEl, "treatAsChar", 1) == 1;
+                tblHorzAlign = ReadStrAttr(posEl, "horzAlign", "CENTER").ToUpperInvariant();
+                long hOffRaw = ReadLongAttr(posEl, "horzOffset", 0);
+                long vOffRaw = ReadLongAttr(posEl, "vertOffset", 0);
                 int hOffSigned = unchecked((int)(uint)hOffRaw);
                 int vOffSigned = unchecked((int)(uint)vOffRaw);
                 tblHorzOffsetMm = HwpUnits.HwpUnitToMm(hOffSigned);
                 tblVertOffsetMm = HwpUnits.HwpUnitToMm(vOffSigned);
             }
 
-            var trMatches = Regex.Matches(tblInner, @"<(?:hp|ns\d+):tr\b[^>]*>([\s\S]*?)</(?:hp|ns\d+):tr>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
+            var trEls = tblEl.Elements(HpNs + "tr").ToList();
             if (declaredRows < 0 || declaredCols < 0)
                 throw new InvalidDataException("HWPX table dimensions cannot be negative.");
-            int rCount = Math.Max(declaredRows, trMatches.Count);
+            int rCount = Math.Max(declaredRows, trEls.Count);
             if (rCount <= 0) return null;
 
             int cCount = Math.Max(1, declaredCols);
-            foreach (Match tr in trMatches)
+            foreach (var trEl in trEls)
             {
-                int tcCnt = Regex.Matches(tr.Groups[1].Value, @"<(?:hp|ns\d+):tc\b", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout).Count;
+                int tcCnt = trEl.Elements(HpNs + "tc").Count();
                 if (tcCnt > cCount) cCount = tcCnt;
             }
             HwpSecurity.ValidateTableDimensions(rCount, cCount);
@@ -2783,22 +2840,21 @@ namespace HwpAiAssistant
 
             bool firstRowHeader = true;
             int rIdx = 0;
-            foreach (Match tr in trMatches)
+            foreach (var trEl in trEls)
             {
                 int cFallback = 0;
-                foreach (Match tc in Regex.Matches(tr.Groups[1].Value, @"<(?:hp|ns\d+):tc\b([^>]*)>([\s\S]*?)</(?:hp|ns\d+):tc>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+                foreach (var tcEl in trEl.Elements(HpNs + "tc"))
                 {
-                    string tcAttrs = tc.Groups[1].Value;
-                    string tcBody = tc.Groups[2].Value;
-                    string cellText = ExtractPlainTextFromXmlSegment(tcBody).Trim();
+                    var subListEl = tcEl.Element(HpNs + "subList");
+                    string cellText = ExtractPlainTextFromCellElement(tcEl).Trim();
 
                     int targetR = rIdx;
                     int targetC = cFallback;
-                    var mAddr = Regex.Match(tcBody, @"<(?:hp|ns\d+):cellAddr\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                    if (mAddr.Success)
+                    var addrEl = tcEl.Element(HpNs + "cellAddr");
+                    if (addrEl != null)
                     {
-                        targetC = ReadIntAttr(mAddr.Groups[1].Value, "colAddr", targetC);
-                        targetR = ReadIntAttr(mAddr.Groups[1].Value, "rowAddr", targetR);
+                        targetC = ReadIntAttr(addrEl, "colAddr", targetC);
+                        targetR = ReadIntAttr(addrEl, "rowAddr", targetR);
                     }
                     else
                     {
@@ -2806,46 +2862,45 @@ namespace HwpAiAssistant
                     }
 
                     int colSpan = 1, rowSpan = 1;
-                    var mSpan = Regex.Match(tcBody, @"<(?:hp|ns\d+):cellSpan\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                    if (mSpan.Success)
+                    var spanEl = tcEl.Element(HpNs + "cellSpan");
+                    if (spanEl != null)
                     {
-                        colSpan = Math.Max(1, Math.Min(HwpSecurity.MaxTableCols, ReadIntAttr(mSpan.Groups[1].Value, "colSpan", 1)));
-                        rowSpan = Math.Max(1, Math.Min(HwpSecurity.MaxTableRows, ReadIntAttr(mSpan.Groups[1].Value, "rowSpan", 1)));
+                        colSpan = Math.Max(1, Math.Min(HwpSecurity.MaxTableCols, ReadIntAttr(spanEl, "colSpan", 1)));
+                        rowSpan = Math.Max(1, Math.Min(HwpSecurity.MaxTableRows, ReadIntAttr(spanEl, "rowSpan", 1)));
                     }
 
                     if (targetR >= 0 && targetR < rCount && targetC >= 0 && targetC < cCount)
                     {
                         var master = grid[targetR][targetC];
                         master.Text = cellText;
-                        if (tcBody.IndexOf("fieldBegin", StringComparison.OrdinalIgnoreCase) >= 0)
+                        if (subListEl != null && HasDirectClickHereFieldInSubList(subListEl))
                         {
                             var cellFields = new List<StandaloneField>();
-                            string fieldText = ParseHwpxCellTextWithFields(tcBody, cellFields);
+                            string fieldText = ParseHwpxCellTextWithFields(subListEl, cellFields);
                             if (cellFields.Count > 0)
                             {
                                 master.Text = fieldText;
                                 master.Fields = cellFields;
                             }
                         }
-                        if (targetR == 0 && ReadIntAttr(tcAttrs, "header", 0) == 0) firstRowHeader = false;
-                        var mSub = Regex.Match(tcBody, @"<(?:hp|ns\d+):subList\b([^>]*)>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (mSub.Success) master.VertAlign = ReadStrAttr(mSub.Groups[1].Value, "vertAlign", "CENTER").ToUpperInvariant();
+                        if (targetR == 0 && ReadIntAttr(tcEl, "header", 0) == 0) firstRowHeader = false;
+                        if (subListEl != null) master.VertAlign = ReadStrAttr(subListEl, "vertAlign", "CENTER").ToUpperInvariant();
                         master.ColSpan = colSpan;
                         master.RowSpan = rowSpan;
                         master.IsMergedHidden = false;
                         master.BackgroundColor = "#FFFFFF";
-                        master.Bold = ReadIntAttr(tcAttrs, "header", 0) == 1;
+                        master.Bold = ReadIntAttr(tcEl, "header", 0) == 1;
 
-                        var mCellSz = Regex.Match(tcBody, @"<(?:hp|ns\d+):cellSz\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (mCellSz.Success)
+                        var cellSzEl = tcEl.Element(HpNs + "cellSz");
+                        if (cellSzEl != null)
                         {
-                            int cwHu = ReadIntAttr(mCellSz.Groups[1].Value, "width", 0);
-                            int chHu = ReadIntAttr(mCellSz.Groups[1].Value, "height", 0);
+                            int cwHu = ReadIntAttr(cellSzEl, "width", 0);
+                            int chHu = ReadIntAttr(cellSzEl, "height", 0);
                             if (cwHu > 0) master.WidthMm = HwpUnits.HwpUnitToMm(cwHu);
                             if (chHu > 0) master.HeightMm = HwpUnits.HwpUnitToMm(chHu);
                         }
 
-                        int bfId = ReadIntAttr(tcAttrs, "borderFillIDRef", tblBfId);
+                        int bfId = ReadIntAttr(tcEl, "borderFillIDRef", tblBfId);
                         HwpxParsedBorderFill bfInfo;
                         if (_loadedBorderFills.TryGetValue(bfId, out bfInfo))
                         {
@@ -2870,35 +2925,47 @@ namespace HwpAiAssistant
                                 master.BackgroundColor = bgHex;
                         }
 
-                        var mCellP = Regex.Match(tcBody, @"<(?:hp|ns\d+):p\b([^>]*)", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (mCellP.Success)
+                        var pContainer = subListEl ?? tcEl;
+                        var firstCellP = pContainer.Elements(HpNs + "p").FirstOrDefault();
+                        if (firstCellP != null)
                         {
-                            int pid = ReadIntAttr(mCellP.Groups[1].Value, "paraPrIDRef", -1);
+                            int pid = ReadIntAttr(firstCellP, "paraPrIDRef", -1);
                             HwpxParsedParaPr pp;
                             if (_loadedParaPrs.TryGetValue(pid, out pp))
                                 master.HorzAlign = pp.Alignment;
-                        }
-                        var mCellRun = Regex.Match(tcBody, @"<(?:hp|ns\d+):run\b([^>]*)", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (mCellRun.Success)
-                        {
-                            int cid = ReadIntAttr(mCellRun.Groups[1].Value, "charPrIDRef", -1);
-                            HwpxParsedCharPr cp;
-                            if (_loadedCharPrs.TryGetValue(cid, out cp))
+
+                            var firstCellRun = pContainer.Elements(HpNs + "p")
+                                .SelectMany(p => p.Elements(HpNs + "run"))
+                                .FirstOrDefault();
+                            if (firstCellRun != null)
                             {
-                                master.FontFamily = cp.FontFamily;
-                                master.FontSizePt = cp.SizePt;
-                                master.Bold = cp.Bold;
-                                master.Italic = cp.Italic;
-                                master.Underline = cp.Underline;
-                                master.TextColor = cp.TextColor;
+                                int cid = ReadIntAttr(firstCellRun, "charPrIDRef", -1);
+                                HwpxParsedCharPr cp;
+                                if (_loadedCharPrs.TryGetValue(cid, out cp))
+                                {
+                                    master.FontFamily = cp.FontFamily;
+                                    master.FontSizePt = cp.SizePt;
+                                    master.Bold = cp.Bold;
+                                    master.Italic = cp.Italic;
+                                    master.Underline = cp.Underline;
+                                    master.TextColor = cp.TextColor;
+                                }
                             }
                         }
-                        foreach (Match lsm in Regex.Matches(tcBody, @"<(?:hp|ns\d+):lineseg\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+                        foreach (var cellP in pContainer.Elements(HpNs + "p"))
                         {
-                            int tp = ReadIntAttr(lsm.Groups[1].Value, "textpos", -1);
-                            if (tp >= 0) master.LineSegTextPositions.Add(tp);
+                            foreach (var lsaEl in cellP.Elements(HpNs + "linesegarray"))
+                            {
+                                foreach (var lsEl in lsaEl.Elements(HpNs + "lineseg"))
+                                {
+                                    int tp = ReadIntAttr(lsEl, "textpos", -1);
+                                    if (tp >= 0) master.LineSegTextPositions.Add(tp);
+                                }
+                            }
                         }
-                        ParseHwpxSignatureCommentIntoCell(tcBody, master);
+                        string sigMeta = FindDirectCommentPayload(tcEl, "hwpsign:");
+                        if (sigMeta != null)
+                            ParseHwpxSignatureMetaIntoCell(sigMeta, master);
 
                         if (rowSpan > 1 || colSpan > 1)
                         {
@@ -2952,6 +3019,39 @@ namespace HwpAiAssistant
             return block;
         }
 
+        private static string ExtractPlainTextFromCellElement(XElement tcEl)
+        {
+            if (tcEl == null) return "";
+            var pContainer = tcEl.Element(HpNs + "subList") ?? tcEl;
+            var pLines = new List<string>();
+            foreach (var cellP in pContainer.Elements(HpNs + "p"))
+            {
+                var lineSb = new StringBuilder();
+                foreach (var runEl in cellP.Elements(HpNs + "run"))
+                {
+                    foreach (var tEl in runEl.Elements(HpNs + "t"))
+                    {
+                        string decoded = DecodeHwpxTElement(tEl);
+                        if (!string.IsNullOrEmpty(decoded))
+                            lineSb.Append(decoded);
+                    }
+                }
+                if (lineSb.Length > 0)
+                    pLines.Add(lineSb.ToString());
+            }
+            return string.Join("\n", pLines.ToArray());
+        }
+
+        private static bool HasDirectClickHereFieldInSubList(XElement subListEl)
+        {
+            if (subListEl == null) return false;
+            foreach (var cellP in subListEl.Elements(HpNs + "p"))
+            {
+                if (HasDirectClickHereField(cellP)) return true;
+            }
+            return false;
+        }
+
         private static string ExtractPlainTextFromXmlSegment(string xmlSeg)
         {
             if (string.IsNullOrEmpty(xmlSeg)) return "";
@@ -2994,66 +3094,78 @@ namespace HwpAiAssistant
             return sb.ToString();
         }
 
-        private static string DecodeHwpxTextContent(string raw)
-        {
-            raw = Regex.Replace(raw ?? "", @"<(?:hp|ns\d+):lineBreak\s*/?>", "\n", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            raw = Regex.Replace(raw, @"<(?:hp|ns\d+):tab\b[^>]*/?>", "\t", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            raw = Regex.Replace(raw, @"<[^>]+>", "", RegexOptions.None, HwpSecurity.RegexTimeout);
-            return NormalizeHwpPuaChars(WebUtility.HtmlDecode(raw));
-        }
-
-        private static readonly Regex HwpxFieldTokenRegex = new Regex(
-            @"<(?:hp|ns\d+):t\b[^>]*/>|<(?:hp|ns\d+):t\b[^>]*>([\s\S]*?)</(?:hp|ns\d+):t>|<(?:hp|ns\d+):fieldBegin\b([^>]*)>([\s\S]*?)</(?:hp|ns\d+):fieldBegin>|<(?:hp|ns\d+):fieldEnd\b([^>]*)/?>",
-            RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-
-        // Parse plain text and CLICK_HERE field positions from paragraph XML.
-        private static string ParseHwpxTextWithFields(string paraXml, List<StandaloneField> fields)
+        // Parse plain text and CLICK_HERE field positions from a paragraph XElement (direct runs only).
+        private static string ParseHwpxTextWithFields(XElement pEl, List<StandaloneField> fields)
         {
             var sb = new StringBuilder();
+            if (pEl == null) return "";
             var open = new Dictionary<string, StandaloneField>(StringComparer.Ordinal);
-            foreach (Match m in HwpxFieldTokenRegex.Matches(paraXml ?? ""))
+            foreach (var runEl in pEl.Elements(HpNs + "run"))
             {
-                if (m.Groups[1].Success)
+                foreach (var child in runEl.Elements())
                 {
-                    sb.Append(DecodeHwpxTextContent(m.Groups[1].Value));
-                }
-                else if (m.Groups[2].Success)
-                {
-                    string attrs = m.Groups[2].Value;
-                    if (!ReadStrAttr(attrs, "type", "").Equals("CLICK_HERE", StringComparison.OrdinalIgnoreCase)) continue;
-                    string body = m.Groups[3].Value;
-                    var f = new StandaloneField
+                    if (child.Name == HpNs + "t")
                     {
-                        Name = WebUtility.HtmlDecode(ReadStrAttr(attrs, "name", "")),
-                        Start = sb.Length
-                    };
-                    var md = Regex.Match(body, @"<(?:hp|ns\d+):stringParam\b[^>]*name=""Direction""[^>]*>([\s\S]*?)</(?:hp|ns\d+):stringParam>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                    var mh = Regex.Match(body, @"<(?:hp|ns\d+):stringParam\b[^>]*name=""HelpState""[^>]*>([\s\S]*?)</(?:hp|ns\d+):stringParam>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                    if (md.Success) f.Direction = WebUtility.HtmlDecode(md.Groups[1].Value);
-                    if (mh.Success) f.Help = WebUtility.HtmlDecode(mh.Groups[1].Value);
-                    if (!md.Success)
-                    {
-                        var mc = Regex.Match(body, @"Direction:wstring:(\d+):", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        if (mc.Success)
-                        {
-                            string cmd = WebUtility.HtmlDecode(body.Substring(mc.Index + mc.Length));
-                            int n;
-                            if (int.TryParse(mc.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out n) && n >= 0)
-                                f.Direction = cmd.Substring(0, Math.Min(n, cmd.Length));
-                        }
+                        sb.Append(DecodeHwpxTElement(child));
                     }
-                    string id = ReadStrAttr(attrs, "id", "");
-                    open[id] = f;
-                    fields.Add(f);
-                }
-                else if (m.Groups[4].Success || m.Value.IndexOf("fieldEnd", StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    string beginId = ReadStrAttr(m.Groups[4].Value, "beginIDRef", "");
-                    StandaloneField f;
-                    if (open.TryGetValue(beginId, out f))
+                    else if (child.Name == HpNs + "ctrl")
                     {
-                        f.Length = sb.Length - f.Start;
-                        open.Remove(beginId);
+                        foreach (var ctrlChild in child.Elements())
+                        {
+                            if (ctrlChild.Name == HpNs + "fieldBegin")
+                            {
+                                if (!ReadStrAttr(ctrlChild, "type", "").Equals("CLICK_HERE", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                var f = new StandaloneField
+                                {
+                                    Name = ReadStrAttr(ctrlChild, "name", ""),
+                                    Start = sb.Length
+                                };
+                                bool foundDir = false;
+                                string cmdVal = null;
+                                foreach (var sp in ctrlChild.Descendants(HpNs + "stringParam"))
+                                {
+                                    string spName = ReadStrAttr(sp, "name", "");
+                                    if (spName.Equals("Direction", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        f.Direction = sp.Value;
+                                        foundDir = true;
+                                    }
+                                    else if (spName.Equals("HelpState", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        f.Help = sp.Value;
+                                    }
+                                    else if (spName.Equals("Command", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        cmdVal = sp.Value;
+                                    }
+                                }
+                                if (!foundDir && !string.IsNullOrEmpty(cmdVal))
+                                {
+                                    var mc = Regex.Match(cmdVal, @"Direction:wstring:(\d+):", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
+                                    if (mc.Success)
+                                    {
+                                        string cmd = cmdVal.Substring(mc.Index + mc.Length);
+                                        int n;
+                                        if (int.TryParse(mc.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out n) && n >= 0)
+                                            f.Direction = cmd.Substring(0, Math.Min(n, cmd.Length));
+                                    }
+                                }
+                                string id = ReadStrAttr(ctrlChild, "id", "");
+                                open[id] = f;
+                                fields.Add(f);
+                            }
+                            else if (ctrlChild.Name == HpNs + "fieldEnd")
+                            {
+                                string beginId = ReadStrAttr(ctrlChild, "beginIDRef", "");
+                                StandaloneField f;
+                                if (open.TryGetValue(beginId, out f))
+                                {
+                                    f.Length = sb.Length - f.Start;
+                                    open.Remove(beginId);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3061,14 +3173,15 @@ namespace HwpAiAssistant
         }
 
         // Join multi-paragraph cell content with "\n" while tracking field positions.
-        private static string ParseHwpxCellTextWithFields(string tcBody, List<StandaloneField> fields)
+        private static string ParseHwpxCellTextWithFields(XElement subListEl, List<StandaloneField> fields)
         {
+            if (subListEl == null) return "";
             var parts = new List<string>();
             int offset = 0;
-            foreach (Match pm in Regex.Matches(tcBody ?? "", @"<(?:hp|ns\d+):p\b[^>]*>([\s\S]*?)</(?:hp|ns\d+):p>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+            foreach (var cellP in subListEl.Elements(HpNs + "p"))
             {
                 var local = new List<StandaloneField>();
-                string t = ParseHwpxTextWithFields(pm.Groups[1].Value, local);
+                string t = ParseHwpxTextWithFields(cellP, local);
                 if (parts.Count > 0) offset += 1;
                 foreach (var f in local) { f.Start += offset; fields.Add(f); }
                 parts.Add(t);
@@ -3077,102 +3190,91 @@ namespace HwpAiAssistant
             return string.Join("\n", parts.ToArray());
         }
 
-        private void AppendHwpxParagraphsFromSegment(string segment)
+        private void AppendHwpxParagraphFromElement(XElement pEl)
         {
-            if (string.IsNullOrEmpty(segment)) return;
+            if (pEl == null) return;
 
-            // Replace <hp:rect>...</hp:rect> with a marker BEFORE matching <hp:p>...</hp:p>
-            // because <hp:rect> contains nested <hp:drawText><hp:subList><hp:p>...</hp:p> which otherwise truncates the outer <hp:p> regex!
-            string safeSegment = Regex.Replace(segment, @"<(?:hp|ns\d+):rect\b[\s\S]*?</(?:hp|ns\d+):rect>", "<!--__HWP_RECT_MARKER__-->", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
+            bool hasRectBox = HasDirectBodyRectBox(pEl);
+            bool pageBrk = ReadIntAttr(pEl, "pageBreak", 0) == 1;
+            int styleId = ReadIntAttr(pEl, "styleIDRef", 0);
+            int paraPrId = ReadIntAttr(pEl, "paraPrIDRef", 0);
 
-            foreach (Match pm in Regex.Matches(safeSegment, @"<(?:hp|ns\d+):p\b([^>]*)>([\s\S]*?)</(?:hp|ns\d+):p>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+            int firstCharPrId = -1;
+            var inlineRuns = new List<StandaloneInlineRun>();
+            var sb = new StringBuilder();
+
+            foreach (var runEl in pEl.Elements(HpNs + "run"))
             {
-                string pAttrs = pm.Groups[1].Value;
-                string inner = pm.Groups[2].Value;
-                if (inner.IndexOf("<hp:tbl", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                int runCid = ReadIntAttr(runEl, "charPrIDRef", 0);
+                if (firstCharPrId < 0) firstCharPrId = runCid;
 
-                bool hasRectBox = inner.IndexOf("<!--__HWP_RECT_MARKER__-->", StringComparison.Ordinal) >= 0;
-                bool pageBrk = ReadIntAttr(pAttrs, "pageBreak", 0) == 1;
-                int styleId = ReadIntAttr(pAttrs, "styleIDRef", 0);
-                int paraPrId = ReadIntAttr(pAttrs, "paraPrIDRef", 0);
-
-                int firstCharPrId = -1;
-                var inlineRuns = new List<StandaloneInlineRun>();
-                var sb = new StringBuilder();
-
-                foreach (Match rm in Regex.Matches(inner, @"<(?:hp|ns\d+):run\b([^>]*)>([\s\S]*?)</(?:hp|ns\d+):run>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+                var runTextSb = new StringBuilder();
+                foreach (var tEl in runEl.Elements(HpNs + "t"))
                 {
-                    int runCid = ReadIntAttr(rm.Groups[1].Value, "charPrIDRef", 0);
-                    if (firstCharPrId < 0) firstCharPrId = runCid;
-
-                    var runTextSb = new StringBuilder();
-                    foreach (Match tm in Regex.Matches(rm.Groups[2].Value, @"<(?:hp|ns\d+):t\b[^>]*>([\s\S]*?)</(?:hp|ns\d+):t>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
-                    {
-                        string raw = tm.Groups[1].Value;
-                        raw = Regex.Replace(raw, @"<(?:hp|ns\d+):lineBreak\s*/?>", "\n", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        raw = Regex.Replace(raw, @"<(?:hp|ns\d+):tab\s*/?>", "\t", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                        raw = Regex.Replace(raw, @"<[^>]+>", "", RegexOptions.None, HwpSecurity.RegexTimeout);
-                        runTextSb.Append(NormalizeHwpPuaChars(WebUtility.HtmlDecode(raw)));
-                    }
-                    string runTxt = runTextSb.ToString();
-                    if (!string.IsNullOrEmpty(runTxt))
-                    {
-                        sb.Append(runTxt);
-                        var ir = new StandaloneInlineRun { Text = runTxt };
-                        HwpxParsedCharPr rcp;
-                        if (_loadedCharPrs.TryGetValue(runCid, out rcp))
-                        {
-                            ir.FontFamily = rcp.FontFamily;
-                            ir.FontSizePt = rcp.SizePt;
-                            ir.CharRatio = rcp.Ratio;
-                            ir.CharSpacing = rcp.Spacing;
-                            ir.Bold = rcp.Bold;
-                            ir.Italic = rcp.Italic;
-                            ir.Underline = rcp.Underline;
-                            ir.Strikeout = rcp.Strikeout;
-                            ir.TextColor = rcp.TextColor;
-                            ir.ShadeColor = rcp.ShadeColor;
-                        }
-                        inlineRuns.Add(ir);
-                    }
+                    runTextSb.Append(DecodeHwpxTElement(tEl));
                 }
-                if (firstCharPrId < 0) firstCharPrId = 0;
-
-                var mImgMeta = Regex.Match(inner, @"<!--hwpimg:([^>]*?)-->", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-                if (mImgMeta.Success)
+                string runTxt = runTextSb.ToString();
+                if (!string.IsNullOrEmpty(runTxt))
                 {
-                    var imgBlock = ParseHwpxImageCommentBlock(mImgMeta.Groups[1].Value);
-                    if (imgBlock != null)
+                    sb.Append(runTxt);
+                    var ir = new StandaloneInlineRun { Text = runTxt };
+                    HwpxParsedCharPr rcp;
+                    if (_loadedCharPrs.TryGetValue(runCid, out rcp))
                     {
-                        Blocks.Add(imgBlock);
-                        continue;
+                        ir.FontFamily = rcp.FontFamily;
+                        ir.FontSizePt = rcp.SizePt;
+                        ir.CharRatio = rcp.Ratio;
+                        ir.CharSpacing = rcp.Spacing;
+                        ir.Bold = rcp.Bold;
+                        ir.Italic = rcp.Italic;
+                        ir.Underline = rcp.Underline;
+                        ir.Strikeout = rcp.Strikeout;
+                        ir.TextColor = rcp.TextColor;
+                        ir.ShadeColor = rcp.ShadeColor;
                     }
+                    inlineRuns.Add(ir);
                 }
+            }
+            if (firstCharPrId < 0) firstCharPrId = 0;
 
-                string text = Regex.Replace(sb.ToString(), @"\s*\[(?:각주|미주):\d+\]", "", RegexOptions.None, HwpSecurity.RegexTimeout);
-                var paraFields = new List<StandaloneField>();
-                if (inner.IndexOf("fieldBegin", StringComparison.OrdinalIgnoreCase) >= 0)
+            string imgMeta = FindDirectCommentPayload(pEl, "hwpimg:");
+            if (imgMeta != null)
+            {
+                var imgBlock = ParseHwpxImageCommentBlock(imgMeta);
+                if (imgBlock != null)
                 {
-                    string fieldText = ParseHwpxTextWithFields(inner, paraFields);
-                    if (paraFields.Count > 0) text = fieldText;
+                    Blocks.Add(imgBlock);
+                    return;
                 }
-                bool hasSigMeta = inner.IndexOf("<!--hwpsign:", StringComparison.OrdinalIgnoreCase) >= 0;
-                if (!string.IsNullOrEmpty(text) || pageBrk || hasSigMeta || hasRectBox || paraFields.Count > 0)
-                {
-                    var para = StandaloneDocBlock.CreateParagraph(text);
-                    para.Fields = paraFields;
-                    para.HasLeadingRectBox = hasRectBox;
-                    para.InlineRuns = inlineRuns;
-                    ParseHwpxSignatureCommentIntoBlock(inner, para);
-                    para.PageBreakBefore = pageBrk;
+            }
 
-                    // Parse <hp:linesegarray> for exact HWP line-break positions and vertical page positions
-                    foreach (Match lsm in Regex.Matches(inner, @"<(?:hp|ns\d+):lineseg\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+            string text = Regex.Replace(sb.ToString(), @"\s*\[(?:각주|미주):\d+\]", "", RegexOptions.None, HwpSecurity.RegexTimeout);
+            var paraFields = new List<StandaloneField>();
+            if (HasDirectClickHereField(pEl))
+            {
+                string fieldText = ParseHwpxTextWithFields(pEl, paraFields);
+                if (paraFields.Count > 0) text = fieldText;
+            }
+            string sigMeta = FindDirectCommentPayload(pEl, "hwpsign:");
+            bool hasSigMeta = sigMeta != null;
+            if (!string.IsNullOrEmpty(text) || pageBrk || hasSigMeta || hasRectBox || paraFields.Count > 0)
+            {
+                var para = StandaloneDocBlock.CreateParagraph(text);
+                para.Fields = paraFields;
+                para.HasLeadingRectBox = hasRectBox;
+                para.InlineRuns = inlineRuns;
+                if (hasSigMeta)
+                    ParseHwpxSignatureMetaIntoBlock(sigMeta, para);
+                para.PageBreakBefore = pageBrk;
+
+                // Parse direct <hp:linesegarray> for exact HWP line-break positions and vertical page positions
+                foreach (var lsaEl in pEl.Elements(HpNs + "linesegarray"))
+                {
+                    foreach (var lsEl in lsaEl.Elements(HpNs + "lineseg"))
                     {
-                        string lsa = lsm.Groups[1].Value;
-                        int tpos = ReadIntAttr(lsa, "textpos", -1);
-                        int vpos = ReadIntAttr(lsa, "vertpos", -1);
-                        int hpos = ReadIntAttr(lsa, "horzpos", 0);
+                        int tpos = ReadIntAttr(lsEl, "textpos", -1);
+                        int vpos = ReadIntAttr(lsEl, "vertpos", -1);
+                        int hpos = ReadIntAttr(lsEl, "horzpos", 0);
                         if (tpos >= 0)
                         {
                             para.LineSegTextPositions.Add(tpos);
@@ -3184,42 +3286,42 @@ namespace HwpAiAssistant
                             para.LastLineVertPos = vpos;
                         }
                     }
-
-                    string loadedStyleName;
-                    var st = _loadedStyleNames.TryGetValue(styleId, out loadedStyleName)
-                        ? Styles.FirstOrDefault(s => string.Equals(s.EngName, loadedStyleName, StringComparison.OrdinalIgnoreCase) || s.Name == loadedStyleName)
-                        : Styles.FirstOrDefault(s => s.Id == styleId);
-                    if (st != null && st.Id > 0)
-                        para.ApplyStyleDef(st);
-
-                    HwpxParsedParaPr pp;
-                    if (_loadedParaPrs.TryGetValue(paraPrId, out pp))
-                    {
-                        para.Alignment = pp.Alignment;
-                        para.LineSpacingPercent = pp.LineSpacingPercent;
-                        para.LeftIndentPt = pp.LeftIndentPt;
-                        para.RightIndentPt = pp.RightIndentPt;
-                        para.FirstLineIndentPt = pp.FirstLineIndentPt;
-                        para.SpaceBeforePt = pp.SpaceBeforePt;
-                        para.SpaceAfterPt = pp.SpaceAfterPt;
-                    }
-                    HwpxParsedCharPr cp;
-                    if (_loadedCharPrs.TryGetValue(firstCharPrId, out cp))
-                    {
-                        para.FontFamily = cp.FontFamily;
-                        para.FontSizePt = cp.SizePt;
-                        para.CharRatio = cp.Ratio;
-                        para.CharSpacing = cp.Spacing;
-                        para.Bold = cp.Bold;
-                        para.Italic = cp.Italic;
-                        para.Underline = cp.Underline;
-                        para.Strikeout = cp.Strikeout;
-                        para.TextColor = cp.TextColor;
-                        para.ShadeColor = cp.ShadeColor;
-                        para.IsHeading = (cp.Bold && cp.SizePt >= 13.0) || hasRectBox;
-                    }
-                    Blocks.Add(para);
                 }
+
+                string loadedStyleName;
+                var st = _loadedStyleNames.TryGetValue(styleId, out loadedStyleName)
+                    ? Styles.FirstOrDefault(s => string.Equals(s.EngName, loadedStyleName, StringComparison.OrdinalIgnoreCase) || s.Name == loadedStyleName)
+                    : Styles.FirstOrDefault(s => s.Id == styleId);
+                if (st != null && st.Id > 0)
+                    para.ApplyStyleDef(st);
+
+                HwpxParsedParaPr pp;
+                if (_loadedParaPrs.TryGetValue(paraPrId, out pp))
+                {
+                    para.Alignment = pp.Alignment;
+                    para.LineSpacingPercent = pp.LineSpacingPercent;
+                    para.LeftIndentPt = pp.LeftIndentPt;
+                    para.RightIndentPt = pp.RightIndentPt;
+                    para.FirstLineIndentPt = pp.FirstLineIndentPt;
+                    para.SpaceBeforePt = pp.SpaceBeforePt;
+                    para.SpaceAfterPt = pp.SpaceAfterPt;
+                }
+                HwpxParsedCharPr cp;
+                if (_loadedCharPrs.TryGetValue(firstCharPrId, out cp))
+                {
+                    para.FontFamily = cp.FontFamily;
+                    para.FontSizePt = cp.SizePt;
+                    para.CharRatio = cp.Ratio;
+                    para.CharSpacing = cp.Spacing;
+                    para.Bold = cp.Bold;
+                    para.Italic = cp.Italic;
+                    para.Underline = cp.Underline;
+                    para.Strikeout = cp.Strikeout;
+                    para.TextColor = cp.TextColor;
+                    para.ShadeColor = cp.ShadeColor;
+                    para.IsHeading = (cp.Bold && cp.SizePt >= 13.0) || hasRectBox;
+                }
+                Blocks.Add(para);
             }
         }
 
@@ -3257,11 +3359,10 @@ namespace HwpAiAssistant
                 b64);
         }
 
-        private static void ParseHwpxSignatureCommentIntoCell(string xml, StandaloneTableCell cell)
+        private static void ParseHwpxSignatureMetaIntoCell(string meta, StandaloneTableCell cell)
         {
-            var m = Regex.Match(xml ?? "", @"<!--hwpsign:([^>]*?)-->", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (!m.Success || cell == null) return;
-            var dict = ParseKeyValMeta(m.Groups[1].Value);
+            if (string.IsNullOrEmpty(meta) || cell == null) return;
+            var dict = ParseKeyValMeta(meta);
             string v;
             if (dict.TryGetValue("req", out v)) cell.IsSignatureRequest = (v == "1");
             if (dict.TryGetValue("rec", out v)) cell.SignatureRequestRecipient = Uri.UnescapeDataString(v);
@@ -3276,15 +3377,14 @@ namespace HwpAiAssistant
             }
             if (dict.TryGetValue("png", out v) && !string.IsNullOrEmpty(v))
             {
-                try { cell.SignatureImageBytes = Convert.FromBase64String(v); } catch { }
+                try { cell.SignatureImageBytes = Convert.FromBase64String(v); } catch (FormatException) { }
             }
         }
 
-        private static void ParseHwpxSignatureCommentIntoBlock(string xml, StandaloneDocBlock block)
+        private static void ParseHwpxSignatureMetaIntoBlock(string meta, StandaloneDocBlock block)
         {
-            var m = Regex.Match(xml ?? "", @"<!--hwpsign:([^>]*?)-->", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (!m.Success || block == null) return;
-            var dict = ParseKeyValMeta(m.Groups[1].Value);
+            if (string.IsNullOrEmpty(meta) || block == null) return;
+            var dict = ParseKeyValMeta(meta);
             string v;
             if (dict.TryGetValue("req", out v)) block.IsSignatureRequest = (v == "1");
             if (dict.TryGetValue("rec", out v)) block.SignatureRequestRecipient = Uri.UnescapeDataString(v);
@@ -3299,7 +3399,7 @@ namespace HwpAiAssistant
             }
             if (dict.TryGetValue("png", out v) && !string.IsNullOrEmpty(v))
             {
-                try { block.SignatureImageBytes = Convert.FromBase64String(v); } catch { }
+                try { block.SignatureImageBytes = Convert.FromBase64String(v); } catch (FormatException) { }
             }
         }
 
@@ -3342,25 +3442,31 @@ namespace HwpAiAssistant
             return d;
         }
 
-        private static void CommitTempFileAtomically(string tempPath, string targetPath)
+        internal static void CommitTempFileAtomically(string tempPath, string targetPath)
         {
-            if (File.Exists(targetPath))
+            // On Windows, ReplaceFileW with a null backup path replaces atomically while preserving
+            // target metadata without creating or deleting any user .bak file.
+            // On POSIX systems, File.Move(..., overwrite: true) executes an atomic rename(2) directly.
+            if (OperatingSystem.IsWindows() && File.Exists(targetPath))
             {
-                string backupPath = targetPath + ".bak";
                 try
                 {
-                    if (File.Exists(backupPath)) File.Delete(backupPath);
-                    File.Replace(tempPath, targetPath, backupPath, true);
-                    if (File.Exists(backupPath)) File.Delete(backupPath);
+                    File.Replace(tempPath, targetPath, destinationBackupFileName: null, ignoreMetadataErrors: true);
                     return;
                 }
-                catch
-                {
-                    // Fallback if File.Replace is not supported on the filesystem
-                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (PlatformNotSupportedException) { }
             }
-            File.Copy(tempPath, targetPath, true);
-            File.Delete(tempPath);
+            try
+            {
+                File.Move(tempPath, targetPath, overwrite: true);
+            }
+            catch (IOException)
+            {
+                File.Copy(tempPath, targetPath, overwrite: true);
+                File.Delete(tempPath);
+            }
         }
 
         private void SaveHwpx(string path)
@@ -4134,27 +4240,31 @@ namespace HwpAiAssistant
                 try
                 {
                     CfbStream fhStream;
-                    if (root.TryOpenStream("FileHeader", out fhStream) && fhStream != null)
+                    if (!root.TryOpenStream("FileHeader", out fhStream) || fhStream == null)
+                        throw new InvalidDataException("Not a valid HWP 5.0 document: missing FileHeader stream.");
+                    using (fhStream)
                     {
-                        using (fhStream)
-                        {
-                            byte[] fh = ReadCfStream(fhStream, ref remainingTotalBytes);
-                            if (fh.Length >= 40)
-                            {
-                                uint flags = BitConverter.ToUInt32(fh, 36);
-                                compressed = (flags & 1u) != 0;
-                                encrypted = (flags & 2u) != 0;
-                            }
-                        }
+                        byte[] fh = ReadCfStream(fhStream, ref remainingTotalBytes);
+                        if (fh.Length < 40)
+                            throw new InvalidDataException("Not a valid HWP 5.0 document: truncated FileHeader stream.");
+                        string sig = Encoding.ASCII.GetString(fh, 0, 17);
+                        if (!string.Equals(sig, "HWP Document File", StringComparison.Ordinal))
+                            throw new InvalidDataException("Not a valid HWP 5.0 document: unrecognized FileHeader signature.");
+                        uint flags = BitConverter.ToUInt32(fh, 36);
+                        compressed = (flags & 1u) != 0;
+                        encrypted = (flags & 2u) != 0;
                     }
                 }
                 catch (InvalidDataException) { throw; }
-                catch { }
+                catch (Exception ex)
+                {
+                    throw new InvalidDataException("Failed to read HWP 5.0 FileHeader: " + ex.Message, ex);
+                }
 
                 if (encrypted)
                     throw new NotSupportedException("Password-protected .hwp files are not supported.");
 
-                bool parsedBody = false;
+                bool foundBodySection = false;
                 try
                 {
                     Storage bodyStg;
@@ -4165,6 +4275,7 @@ namespace HwpAiAssistant
                             CfbStream secStream;
                             if (!bodyStg.TryOpenStream("Section" + secIdx, out secStream) || secStream == null)
                                 break;
+                            foundBodySection = true;
                             byte[] rawSec;
                             using (secStream)
                             {
@@ -4190,16 +4301,18 @@ namespace HwpAiAssistant
                             }
                             if (secIdx > 0 && Blocks.Count > 0)
                                 Blocks.Add(StandaloneDocBlock.CreatePageBreak());
-                            if (ParseHwp5SectionRecords(recordBytes))
-                                parsedBody = true;
+                            ParseHwp5SectionRecords(recordBytes);
                         }
                     }
                 }
                 catch (NotSupportedException) { throw; }
                 catch (InvalidDataException) { throw; }
-                catch { }
+                catch (Exception ex)
+                {
+                    throw new InvalidDataException("Failed to parse HWP 5.0 BodyText section: " + ex.Message, ex);
+                }
 
-                if (!parsedBody || Blocks.Count == 0)
+                if (!foundBodySection)
                 {
                     Blocks.Clear();
                     try
@@ -4212,18 +4325,28 @@ namespace HwpAiAssistant
                                 byte[] prvBytes = ReadCfStream(prvStream, ref remainingTotalBytes);
                                 string prv = Encoding.Unicode.GetString(prvBytes);
                                 ParsePreviewTextFallback(prv);
+                                _loadedFromHwp5PreviewFallback = true;
                             }
+                        }
+                        else
+                        {
+                            throw new InvalidDataException("Not a valid HWP 5.0 document: missing BodyText and PrvText streams.");
                         }
                     }
                     catch (InvalidDataException) { throw; }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        throw new InvalidDataException("Failed to read HWP 5.0 PrvText preview stream: " + ex.Message, ex);
+                    }
                 }
             }
         }
 
         private bool ParseHwp5SectionRecords(byte[] data)
         {
-            if (data == null || data.Length < 4) return false;
+            if (data == null || data.Length == 0) return false;
+            if (data.Length < 4)
+                throw new InvalidDataException("Truncated HWP 5.0 section record header.");
             int pos = 0;
             const int HWPTAG_PARA_TEXT = 67;
             const int HWPTAG_PAGE_DEF = 73;
@@ -4243,11 +4366,13 @@ namespace HwpAiAssistant
                 uint size = (hdr >> 20) & 0xFFF;
                 if (size == 0xFFF)
                 {
-                    if (pos + 4 > data.Length) break;
+                    if (pos + 4 > data.Length)
+                        throw new InvalidDataException("Truncated HWP 5.0 extended record length header.");
                     size = BitConverter.ToUInt32(data, pos);
                     pos += 4;
                 }
-                if (pos + (long)size > data.Length) break;
+                if (pos + (long)size > data.Length)
+                    throw new InvalidDataException("Truncated HWP 5.0 record payload exceeds section length.");
 
                 RecordUnmodeledHwp5Record(tagId, data, pos, size);
 
@@ -4309,6 +4434,8 @@ namespace HwpAiAssistant
                 }
                 pos += (int)size;
             }
+            if (pos < data.Length)
+                throw new InvalidDataException("Truncated HWP 5.0 record header at end of section.");
             FlushPendingHwp5Table(ref pendingTableRows, ref pendingTableCols, ref pendingTableCells, currentTableCells);
             return Blocks.Count > 0;
         }
@@ -4345,8 +4472,22 @@ namespace HwpAiAssistant
                 ushort ch = BitConverter.ToUInt16(buf, i);
                 i += 2;
                 if (ch == 0 || ch == 13) break;
-                if (ch == 9) { sb.Append('\t'); i += 14; continue; }
+                if (ch == 9)
+                {
+                    sb.Append('\t');
+                    // HWP 5.0 inline TAB control is 8 WCHARs (opening 0x0009 + 8-byte payload + 4 reserved zero bytes + closing 0x0009).
+                    // Only skip the 14 trailing bytes when both the reserved bytes are zero and the closing marker matches; bare 2-byte tabs advance by 2 only.
+                    if (i + 14 <= end && BitConverter.ToUInt32(buf, i + 8) == 0u && BitConverter.ToUInt16(buf, i + 12) == 9)
+                        i += 14;
+                    continue;
+                }
                 if (ch == 10) { sb.Append('\n'); continue; }
+                if (ch == 4 || ch == 5 || ch == 6 || ch == 7 || ch == 8 || ch == 19 || ch == 20)
+                {
+                    if (i + 14 <= end && BitConverter.ToUInt16(buf, i + 12) == ch)
+                        i += 14;
+                    continue;
+                }
                 if (ch == 1 || ch == 2 || ch == 3 || ch == 11 || ch == 12 ||
                     ch == 14 || ch == 15 || ch == 16 || ch == 17 || ch == 18 ||
                     ch == 21 || ch == 22 || ch == 23)
@@ -4489,12 +4630,39 @@ namespace HwpAiAssistant
 
         private static void WriteHwp5Para(Stream s, string text, int level)
         {
-            string full = (text ?? "") + "\r";
-            byte[] textBytes = Encoding.Unicode.GetBytes(full);
-            byte[] paraHdr = new byte[22];
-            BitConverter.GetBytes((uint)full.Length).CopyTo(paraHdr, 0);
-            WriteHwp5Record(s, 66, level, paraHdr);
-            WriteHwp5Record(s, 67, level, textBytes);
+            string norm = (text ?? "").Replace("\r\n", "\n").Replace("\r", "\n");
+            using (var ms = new MemoryStream((norm.Length + 1) * 2))
+            {
+                for (int k = 0; k < norm.Length; k++)
+                {
+                    char c = norm[k];
+                    if (c == '\t')
+                    {
+                        // HWP 5.0 inline TAB control: 8 WCHARs (0x0009 + 12 zero bytes + 0x0009)
+                        ms.WriteByte(0x09); ms.WriteByte(0x00);
+                        for (int z = 0; z < 12; z++) ms.WriteByte(0x00);
+                        ms.WriteByte(0x09); ms.WriteByte(0x00);
+                    }
+                    else if (c == '\n')
+                    {
+                        ms.WriteByte(0x0A); ms.WriteByte(0x00);
+                    }
+                    else if (c >= 0x20)
+                    {
+                        ushort u = c;
+                        ms.WriteByte((byte)(u & 0xFF));
+                        ms.WriteByte((byte)(u >> 8));
+                    }
+                }
+                ms.WriteByte(0x0D); ms.WriteByte(0x00);
+
+                byte[] textBytes = ms.ToArray();
+                uint wcharCount = (uint)(textBytes.Length / 2);
+                byte[] paraHdr = new byte[22];
+                BitConverter.GetBytes(wcharCount).CopyTo(paraHdr, 0);
+                WriteHwp5Record(s, 66, level, paraHdr);
+                WriteHwp5Record(s, 67, level, textBytes);
+            }
         }
 
         private static void WriteHwp5Record(Stream s, int tagId, int level, byte[] payload)
@@ -4525,43 +4693,99 @@ namespace HwpAiAssistant
             if (string.IsNullOrEmpty(hml)) return;
             if (hml.Length > 64_000_000)
                 throw new InvalidDataException("HML document exceeds maximum allowed size.");
-            var mPageDef = Regex.Match(hml, @"<PAGEDEF\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (mPageDef.Success)
+
+            var doc = HwpSecurity.ParseXml(hml);
+            if (doc.Root == null) return;
+            VerifyMaxNestingDepth(doc.Root);
+
+            var pageDefEl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("PAGEDEF", StringComparison.OrdinalIgnoreCase));
+            if (pageDefEl != null)
             {
-                string pa = mPageDef.Groups[1].Value;
-                PageSetup.PaperWidthMm = HwpUnits.HwpUnitToMm(ReadIntAttr(pa, "Width", HwpUnits.MmToHwpUnit(210.0)));
-                PageSetup.PaperHeightMm = HwpUnits.HwpUnitToMm(ReadIntAttr(pa, "Height", HwpUnits.MmToHwpUnit(297.0)));
-                PageSetup.IsLandscape = ReadIntAttr(pa, "Landscape", 0) == 1;
+                PageSetup.PaperWidthMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(pageDefEl, "Width", HwpUnits.MmToHwpUnit(210.0)));
+                PageSetup.PaperHeightMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(pageDefEl, "Height", HwpUnits.MmToHwpUnit(297.0)));
+                PageSetup.IsLandscape = ReadIntAttrIgnoreCase(pageDefEl, "Landscape", 0) == 1;
             }
-            var mMargin = Regex.Match(hml, @"<PAGEMARGIN\b([^>]*)/?>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            if (mMargin.Success)
+            var marginEl = doc.Descendants().FirstOrDefault(e => e.Name.LocalName.Equals("PAGEMARGIN", StringComparison.OrdinalIgnoreCase));
+            if (marginEl != null)
             {
-                string ma = mMargin.Groups[1].Value;
-                PageSetup.MarginTopMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Top", HwpUnits.MmToHwpUnit(20.0)));
-                PageSetup.MarginBottomMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Bottom", HwpUnits.MmToHwpUnit(15.0)));
-                PageSetup.MarginLeftMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Left", HwpUnits.MmToHwpUnit(30.0)));
-                PageSetup.MarginRightMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Right", HwpUnits.MmToHwpUnit(30.0)));
-                PageSetup.MarginHeaderMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Header", HwpUnits.MmToHwpUnit(15.0)));
-                PageSetup.MarginFooterMm = HwpUnits.HwpUnitToMm(ReadIntAttr(ma, "Footer", HwpUnits.MmToHwpUnit(15.0)));
+                PageSetup.MarginTopMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Top", HwpUnits.MmToHwpUnit(20.0)));
+                PageSetup.MarginBottomMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Bottom", HwpUnits.MmToHwpUnit(15.0)));
+                PageSetup.MarginLeftMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Left", HwpUnits.MmToHwpUnit(30.0)));
+                PageSetup.MarginRightMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Right", HwpUnits.MmToHwpUnit(30.0)));
+                PageSetup.MarginHeaderMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Header", HwpUnits.MmToHwpUnit(15.0)));
+                PageSetup.MarginFooterMm = HwpUnits.HwpUnitToMm(ReadIntAttrIgnoreCase(marginEl, "Footer", HwpUnits.MmToHwpUnit(15.0)));
             }
 
-            var tables = HmlTableParser.ParseTablesFromHml(hml);
-            foreach (var t in tables)
+            var bodyEl = doc.Root.Elements().FirstOrDefault(e => e.Name.LocalName.Equals("BODY", StringComparison.OrdinalIgnoreCase));
+            var sections = bodyEl != null
+                ? bodyEl.Elements().Where(e => e.Name.LocalName.Equals("SECTION", StringComparison.OrdinalIgnoreCase)).ToList()
+                : new List<XElement>();
+            IEnumerable<XElement> containers = sections.Count > 0
+                ? (IEnumerable<XElement>)sections
+                : new[] { bodyEl ?? doc.Root };
+
+            int tableIndex = 1;
+            foreach (var container in containers)
             {
-                Blocks.Add(StandaloneDocBlock.CreateTable(t.Rows));
-            }
-            string withoutTables = Regex.Replace(hml, @"<TABLE\b[^>]*>[\s\S]*?</TABLE>", "", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout);
-            foreach (Match pm in Regex.Matches(withoutTables, @"<P\b[^>]*>([\s\S]*?)</P>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
-            {
-                var lineSb = new StringBuilder();
-                foreach (Match cm in Regex.Matches(pm.Groups[1].Value, @"<CHAR\b[^>]*>([\s\S]*?)</CHAR>", RegexOptions.IgnoreCase, HwpSecurity.RegexTimeout))
+                foreach (var child in container.Elements())
                 {
-                    string seg = WebUtility.HtmlDecode(Regex.Replace(cm.Groups[1].Value, @"<[^>]+>", "\t", RegexOptions.None, HwpSecurity.RegexTimeout));
-                    lineSb.Append(seg);
+                    string local = child.Name.LocalName;
+                    if (local.Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var tInfo = HmlTableParser.ParseTableElement(child, tableIndex);
+                        if (tInfo != null && tInfo.Rows.Count > 0)
+                        {
+                            Blocks.Add(StandaloneDocBlock.CreateTable(tInfo.Rows));
+                            tableIndex++;
+                        }
+                    }
+                    else if (local.Equals("P", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var paraSb = new StringBuilder();
+                        AppendHmlParagraphElementInOrder(child, paraSb, ref tableIndex);
+                        if (paraSb.Length > 0)
+                            Blocks.Add(StandaloneDocBlock.CreateParagraph(paraSb.ToString()));
+                    }
                 }
-                if (lineSb.Length > 0)
-                    Blocks.Add(StandaloneDocBlock.CreateParagraph(lineSb.ToString()));
             }
+        }
+
+        private void AppendHmlParagraphElementInOrder(XElement container, StringBuilder paraSb, ref int tableIndex)
+        {
+            foreach (var child in container.Elements())
+            {
+                string local = child.Name.LocalName;
+                if (local.Equals("CHAR", StringComparison.OrdinalIgnoreCase))
+                {
+                    paraSb.Append(HmlTableParser.ExtractHmlCharText(child));
+                }
+                else if (local.Equals("TABLE", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (paraSb.Length > 0)
+                    {
+                        Blocks.Add(StandaloneDocBlock.CreateParagraph(paraSb.ToString()));
+                        paraSb.Clear();
+                    }
+                    var tInfo = HmlTableParser.ParseTableElement(child, tableIndex);
+                    if (tInfo != null && tInfo.Rows.Count > 0)
+                    {
+                        Blocks.Add(StandaloneDocBlock.CreateTable(tInfo.Rows));
+                        tableIndex++;
+                    }
+                }
+                else if (local.Equals("TEXT", StringComparison.OrdinalIgnoreCase))
+                {
+                    AppendHmlParagraphElementInOrder(child, paraSb, ref tableIndex);
+                }
+            }
+        }
+
+        private static int ReadIntAttrIgnoreCase(XElement el, string attrName, int defVal)
+        {
+            if (el == null) return defVal;
+            var attr = el.Attributes().FirstOrDefault(a => a.Name.LocalName.Equals(attrName, StringComparison.OrdinalIgnoreCase));
+            int v;
+            return (attr != null && int.TryParse(attr.Value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v)) ? v : defVal;
         }
 
         public string BuildHml2XString()

@@ -17,12 +17,23 @@ namespace HwpAiAssistant.Render
     {
         public int Dpi = 150;      // PNG only
         public int Page;           // 1-based page to write; 0 = every page
+        public bool NoOverwrite;   // refuse if any actual output file already exists
     }
 
     /// <summary>An option that does not fit the document (for example a page number past the end).</summary>
     public sealed class RenderOptionException : Exception
     {
         public RenderOptionException(string message) : base(message) { }
+    }
+
+    /// <summary>An actual render output path already exists when NoOverwrite is set.</summary>
+    public sealed class RenderFileExistsException : Exception
+    {
+        public string TargetPath { get; }
+        public RenderFileExistsException(string targetPath, string message) : base(message)
+        {
+            TargetPath = targetPath;
+        }
     }
 
     public sealed class RenderOutput
@@ -59,6 +70,32 @@ namespace HwpAiAssistant.Render
             var selected = opt.Page > 0 ? new List<int> { opt.Page } : Enumerable.Range(1, pages.Count).ToList();
             string full = Path.GetFullPath(outPath);
             string dir = Path.GetDirectoryName(full);
+            int digits = pages.Count.ToString(CultureInfo.InvariantCulture).Length;
+            var targetFiles = new List<string>(ext == ".pdf" ? 1 : selected.Count);
+            if (ext == ".pdf")
+            {
+                targetFiles.Add(full);
+            }
+            else
+            {
+                string stem = Path.GetFileNameWithoutExtension(full);
+                foreach (int n in selected)
+                {
+                    string file = selected.Count == 1 ? full
+                        : Path.Combine(dir ?? "", stem + "-" + n.ToString(CultureInfo.InvariantCulture).PadLeft(digits, '0') + ".png");
+                    targetFiles.Add(file);
+                }
+            }
+            if (opt.NoOverwrite)
+            {
+                foreach (string target in targetFiles)
+                {
+                    if (File.Exists(target) || Directory.Exists(target))
+                        throw new RenderFileExistsException(target,
+                            "The file already exists: " + target +
+                            ". Ask the user before replacing it, then call again with overwrite=true, or choose a new file name.");
+                }
+            }
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var fonts = new FontSet();
             if (ext == ".pdf")
@@ -96,12 +133,14 @@ namespace HwpAiAssistant.Render
                             pdf.Close();
                         }
                     }
-                    if (File.Exists(full)) File.Delete(full);
-                    File.Move(tmp, full);
+                    StandaloneHwpDocument.CommitTempFileAtomically(tmp, full);
                 }
                 finally
                 {
-                    if (File.Exists(tmp)) File.Delete(tmp);
+                    if (File.Exists(tmp))
+                    {
+                        try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    }
                 }
                 output.Files.Add(full);
                 output.WrittenPages.AddRange(selected);
@@ -110,14 +149,13 @@ namespace HwpAiAssistant.Render
             {
                 int dpi = Math.Max(36, Math.Min(600, opt.Dpi));
                 float s = dpi / 7200f;
-                int digits = pages.Count.ToString(CultureInfo.InvariantCulture).Length;
-                foreach (int n in selected)
+                for (int idx = 0; idx < selected.Count; idx++)
                 {
+                    int n = selected[idx];
                     var pg = pages[n - 1];
                     int w = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Width * s)));
                     int h = Math.Max(1, Math.Min(8192, (int)Math.Round(pg.Height * s)));
-                    string file = selected.Count == 1 ? full
-                        : Path.Combine(dir ?? "", Path.GetFileNameWithoutExtension(full) + "-" + n.ToString(CultureInfo.InvariantCulture).PadLeft(digits, '0') + ".png");
+                    string file = targetFiles[idx];
                     using (var surface = SKSurface.Create(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Premul)))
                     {
                         if (surface == null)
@@ -132,8 +170,20 @@ namespace HwpAiAssistant.Render
                         {
                             if (data == null)
                                 throw new InvalidOperationException("Failed to encode rendered page as PNG.");
-                            using (var fs = File.Create(file))
-                                data.SaveTo(fs);
+                            string tmpPng = file + ".tmp." + Guid.NewGuid().ToString("N");
+                            try
+                            {
+                                using (var fs = new FileStream(tmpPng, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                                    data.SaveTo(fs);
+                                StandaloneHwpDocument.CommitTempFileAtomically(tmpPng, file);
+                            }
+                            finally
+                            {
+                                if (File.Exists(tmpPng))
+                                {
+                                    try { File.Delete(tmpPng); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                                }
+                            }
                         }
                     }
                     output.Files.Add(file);

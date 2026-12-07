@@ -1035,6 +1035,9 @@ namespace HwpAiAssistant
             if (!string.IsNullOrEmpty(Opt.Root))
             {
                 string given = Path.GetFullPath(Opt.Root);
+                string rootPart = Path.GetPathRoot(given);
+                if (!string.IsNullOrEmpty(rootPart) && !string.Equals(given, rootPart, StringComparison.OrdinalIgnoreCase))
+                    given = Path.TrimEndingDirectorySeparator(given);
                 if (!Directory.Exists(given)) error = T("root_missing", given);
                 return given;
             }
@@ -1642,7 +1645,7 @@ namespace HwpAiAssistant
 
         private static string CmdArg(string s)
         {
-            if (s.IndexOfAny(new[] { '"', '%', '!', '\r', '\n' }) >= 0)
+            if (s.IndexOfAny(new[] { '"', '%', '!', '\r', '\n' }) >= 0 || s.EndsWith("\\", StringComparison.Ordinal))
                 throw new InvalidOperationException(T("cmd_unsafe", s));
             return "\"" + s + "\"";
         }
@@ -1739,7 +1742,7 @@ namespace HwpAiAssistant
             ["restart_cli"] = "Claude Code and Codex in a terminal pick up hwp-ai in a newly opened window.",
             ["restart_self"] = "{0} is running this setup, so it was not closed. After setup, quit {0} completely and open it again.",
             ["inuse_self"] = "The program that started this setup runs the installed hwp-ai; it is not ended. Close it and run setup again if the copy fails.",
-            ["cmd_unsafe"] = "This path contains a character cmd.exe cannot pass safely (\" % ! or a line break): {0}",
+            ["cmd_unsafe"] = "This path contains a character cmd.exe cannot pass safely (\" % !, a line break, or a trailing \\): {0}",
             ["toml_manual"] = "{0} defines hwp-ai in a form setup does not edit (dotted keys, an inline table or the table twice), so it was not changed; edit the hwp-ai entry by hand",
             ["press_enter"] = "Press Enter to close."
         };

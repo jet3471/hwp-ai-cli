@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Encodings.Web;
 using System.Text.Json.Nodes;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace HwpAiAssistant
@@ -340,11 +341,12 @@ namespace HwpAiAssistant
                 Tool("hwp_stats", "Count characters, words, lines, paragraphs, tables, footnotes and estimated pages.", true,
                     Props(("file", File("document"))),
                     "file"),
-                Tool("hwp_export", "Convert between .hwpx, .hwp and .hml, or draw the pages to .pdf or .png (one PNG per page: name-1.png, name-2.png, ...; a single file when page is given).", false,
+                Tool("hwp_export", "Convert between .hwpx, .hwp and .hml, or draw the pages to .pdf or .png (one PNG per page: name-1.png, name-2.png, ...; a single file when page is given). Existing output files are not replaced unless overwrite is true.", false,
                     Props(("file", File("source document")),
                           ("out", Str("Output path ending in .hwpx, .hwp, .hml, .pdf or .png." + RootNote())),
                           ("page", Num("PDF or PNG only: draw just this page (1-based).")),
                           ("dpi", Num("PNG only: resolution, 36 to 600 (default 150).")),
+                          ("overwrite", Overwrite("the out file (or page files for multi-page PNG export)")),
                           ("force", Force())),
                     "file", "out"),
                 Tool("hwp_command",
@@ -512,12 +514,17 @@ namespace HwpAiAssistant
                         string file = ReqPath(a, "file", DocExt);
                         string outPath = ReqPath(a, "out", ExportExt);
                         string pageOpt = OptIntText(a, "page"), dpiOpt = OptIntText(a, "dpi");
+                        bool overwrite = OptBool(a, "overwrite");
+                        bool isPng = outPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase);
                         // Without page, PNG export writes name-1.png, name-2.png, ... next to out: none of them may be a link.
-                        if (outPath.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                        if (isPng)
                             RefuseLinkedPngSiblings(outPath);
+                        if (!isPng || pageOpt != null)
+                            RefuseExisting(outPath, overwrite);
                         argv.AddRange(new[] { "export", file, "--out", outPath });
                         if (pageOpt != null) { argv.Add("--page"); argv.Add(pageOpt); }
                         if (dpiOpt != null) { argv.Add("--dpi"); argv.Add(dpiOpt); }
+                        if (!overwrite) argv.Add("--no-overwrite");
                         break;
                     }
                     case "hwp_command":
@@ -579,8 +586,11 @@ namespace HwpAiAssistant
                                     string value = inlineValue ?? (i + 1 < list.Count ? list[++i] : null);
                                     if (value == null)
                                         return ToolError("E_USAGE", opt + " needs a path.");
+                                    string scoped = ScopedPath(value, opt, isOut ? DocExt : null);
+                                    if (isOut && !string.Equals(scoped, file, PathComparison()))
+                                        RefuseExisting(scoped, OptBool(a, "overwrite"));
                                     argv.Add(isOut ? "--out" : "--from");
-                                    argv.Add(ScopedPath(value, opt, isOut ? DocExt : null));
+                                    argv.Add(scoped);
                                     continue;
                                 }
                                 argv.Add(w.IndexOf('\n') >= 0 ? Multiline(w) : w);
@@ -683,19 +693,35 @@ namespace HwpAiAssistant
             string stdout, stderr;
             int exit;
             var overflow = new OutputLimit();
+            using (var cts = new CancellationTokenSource())
             using (var proc = Process.Start(psi))
             {
                 proc.StandardInput.Close();
-                Task<string> outTask = ReadCappedAsync(proc, proc.StandardOutput, overflow);
-                Task<string> errTask = ReadCappedAsync(proc, proc.StandardError, overflow);
+                Task<string> outTask = ReadCappedAsync(proc, proc.StandardOutput, overflow, cts.Token);
+                Task<string> errTask = ReadCappedAsync(proc, proc.StandardError, overflow, cts.Token);
                 if (!proc.WaitForExit(ChildTimeoutMs))
                 {
                     try { proc.Kill(true); } catch { }
-                    return ToolError("E_IO", "The command did not finish within " + (ChildTimeoutMs / 1000) + " seconds and was stopped.");
+                    bool exited = false;
+                    try { exited = proc.WaitForExit(5000); } catch { }
+                    cts.Cancel();
+                    try { Task.WhenAll(outTask, errTask).Wait(2000); } catch { }
+                    ObserveTask(outTask);
+                    ObserveTask(errTask);
+                    string suffix = exited ? " and was stopped." : " and could not be confirmed terminated after kill.";
+                    return ToolError("E_IO", "The command did not finish within " + (ChildTimeoutMs / 1000) + " seconds" + suffix);
                 }
                 proc.WaitForExit();
-                stdout = outTask.Result.Trim();
-                stderr = errTask.Result.Trim();
+                if (overflow.Exceeded)
+                {
+                    cts.Cancel();
+                    try { Task.WhenAll(outTask, errTask).Wait(2000); } catch { }
+                    ObserveTask(outTask);
+                    ObserveTask(errTask);
+                    return ToolError("E_IO", "The command wrote more than " + (MaxChildOutputChars / (1024 * 1024)) + " MB of output and was stopped.");
+                }
+                stdout = outTask.GetAwaiter().GetResult().Trim();
+                stderr = errTask.GetAwaiter().GetResult().Trim();
                 exit = proc.ExitCode;
             }
             if (overflow.Exceeded)
@@ -724,24 +750,43 @@ namespace HwpAiAssistant
             public volatile bool Exceeded;
         }
 
+        private static void ObserveTask(Task t)
+        {
+            if (t == null) return;
+            if (t.IsFaulted)
+            {
+                _ = t.Exception;
+            }
+            else if (!t.IsCompleted)
+            {
+                t.ContinueWith(x => { _ = x.Exception; }, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+            }
+        }
+
         // Reads a child stream up to MaxChildOutputChars; past that the child is stopped and the rest dropped.
-        private static async Task<string> ReadCappedAsync(Process proc, StreamReader reader, OutputLimit limit)
+        private static async Task<string> ReadCappedAsync(Process proc, StreamReader reader, OutputLimit limit, CancellationToken ct)
         {
             var sb = new StringBuilder();
             char[] buf = new char[8192];
-            int n;
-            while ((n = await reader.ReadAsync(buf, 0, buf.Length).ConfigureAwait(false)) > 0)
+            try
             {
-                if (limit.Exceeded) continue;
-                if (sb.Length + n > MaxChildOutputChars)
+                int n;
+                while ((n = await reader.ReadAsync(buf.AsMemory(), ct).ConfigureAwait(false)) > 0)
                 {
-                    limit.Exceeded = true;
-                    sb.Clear();
-                    try { proc.Kill(true); } catch { }
-                    continue;
+                    if (limit.Exceeded) continue;
+                    if (sb.Length + n > MaxChildOutputChars)
+                    {
+                        limit.Exceeded = true;
+                        sb.Clear();
+                        try { proc.Kill(true); } catch { }
+                        continue;
+                    }
+                    sb.Append(buf, 0, n);
                 }
-                sb.Append(buf, 0, n);
             }
+            catch (OperationCanceledException) { }
+            catch (ObjectDisposedException) { }
+            catch (IOException) when (ct.IsCancellationRequested || limit.Exceeded) { }
             return sb.ToString();
         }
 
